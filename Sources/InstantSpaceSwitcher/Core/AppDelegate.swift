@@ -8,7 +8,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   private let menuBarController = MenuBarController()
   private let hotkeyStore = HotkeyStore.shared
   private lazy var preferencesWindowController = PreferencesWindowController()
-  private let movePreview = WindowMovePreview()
   private var moveSession: WindowMoveSession?
   private var moveTask: Task<Void, Never>?
   private var moveStartedAt: TimeInterval = 0
@@ -96,10 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   private func retryIssInit() {
-    if iss_init() {
-      WindowMovePreview.requestAccessIfNeeded()
-      return
-    }
+    guard !iss_init() else { return }
     DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
       self?.retryIssInit()
     }
@@ -267,7 +263,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     iss_cancel_window_transfer()
     moveTask?.cancel()
     moveTask = nil
-    movePreview.hide()
     moveSession = nil
   }
 
@@ -288,9 +283,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     moveStartedAt = now
     moveSession = WindowMoveSession(windowID: windowID, displayID: displayID(&info),
                                     follow: follow, target: index, now: now)
+    advanceWindowMove()
+    guard moveSession != nil else { return }
     moveTask = Task { @MainActor [weak self] in
-      guard !Task.isCancelled else { return }
-      await self?.advanceWindowMove()
       while !Task.isCancelled, let self, self.moveSession != nil {
         // Check visibility only while a transfer is outstanding.
         // The normal Space notification can also complete it between ticks.
@@ -300,25 +295,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case ISSTransferCancelled:
           self.cancelWindowMove()
         default:
-          if self.movePreview.panel != nil {
-            // The bridge dispatches asynchronously. Wait for the real window
-            // to be on screen and raised, then allow a compositor frame.
-            if self.clickedSinceMove(ProcessInfo.processInfo.systemUptime) {
-              self.cancelWindowMove()
-              return
-            }
-            if iss_window_focus_pending() || !WindowMovePreview.isOnScreen(windowID) {
-              try? await Task.sleep(for: .milliseconds(12))
-              continue
-            }
-            try? await Task.sleep(for: .milliseconds(32))
-            guard !Task.isCancelled else { return }
-            if !WindowMovePreview.isOnScreen(windowID) { continue }
-            self.movePreview.hide()
-          } else {
-            try? await Task.sleep(for: .milliseconds(40))
-          }
-          if !Task.isCancelled { await self.advanceWindowMove() }
+          try? await Task.sleep(nanoseconds: 40_000_000)
+          if !Task.isCancelled { self.advanceWindowMove() }
         }
       }
     }
@@ -333,7 +311,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       < now - moveStartedAt
   }
 
-  private func advanceWindowMove() async {
+  private func advanceWindowMove() {
     let now = ProcessInfo.processInfo.systemUptime
     var info = ISSSpaceInfo()
     guard let session = moveSession, !clickedSinceMove(now), iss_get_space_info(&info),
@@ -342,33 +320,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       return
     }
     switch moveSession?.advance(current: info.currentIndex, now: now) {
-    case .move(let window, let target):
-      var index = target
-      if session.follow, index != info.currentIndex, index < info.spaceCount, WindowMovePreview.enabled {
-        let snapshot = await WindowMovePreview.prepare(windowID: window)
-        guard !Task.isCancelled else { return }
-        // Recheck even if capture failed. A click or display change while
-        // waiting must never send the original window to a different Space.
-        var current = ISSSpaceInfo()
-        guard !clickedSinceMove(ProcessInfo.processInfo.systemUptime),
-              iss_get_space_info(&current), current.currentIndex == info.currentIndex,
-              displayID(&current) == session.displayID,
-              iss_focused_window_id() == window else {
-          cancelWindowMove()
-          return
-        }
-        index = moveSession?.destinationAfterCapture(now: ProcessInfo.processInfo.systemUptime) ?? target
-        if let snapshot, index != current.currentIndex, WindowMovePreview.enabled,
-           NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.owner {
-          movePreview.show(snapshot)
-          await movePreview.waitUntilVisible()
-          guard !Task.isCancelled else { return }
-          if clickedSinceMove(ProcessInfo.processInfo.systemUptime) {
-            cancelWindowMove()
-            return
-          }
-        }
-      }
+    case .move(let window, let index):
       guard index < info.spaceCount, iss_move_window_to_index(window, index, session.follow) else {
         cancelWindowMove()
         NSSound.beep()

@@ -19,8 +19,6 @@ final class GeneralSettingsViewController: NSViewController {
     checkboxWithTitle: "Don't switch space when activating Finder", target: nil, action: nil)
   private let followMovedWindowCheckbox = NSButton(
     checkboxWithTitle: "Follow window when moving to another space", target: nil, action: nil)
-  private let previewCheckbox = NSButton(
-    checkboxWithTitle: "Keep a window preview visible during moves", target: nil, action: nil)
   private let edgeDragSwitchCheckbox = NSButton(
     checkboxWithTitle: "Drag window to screen edge to switch space", target: nil, action: nil)
   private let topEdgeMissionControlCheckbox = NSButton(
@@ -73,9 +71,6 @@ final class GeneralSettingsViewController: NSViewController {
     ignoreFinderAppActivationCheckbox.action = #selector(ignoreFinderAppActivationChanged)
     followMovedWindowCheckbox.target = self
     followMovedWindowCheckbox.action = #selector(followMovedWindowChanged)
-    previewCheckbox.target = self
-    previewCheckbox.action = #selector(previewChanged)
-    previewCheckbox.toolTip = "Uses Screen Recording access for one still of the moved window. Nothing is saved."
     edgeDragSwitchCheckbox.target = self
     edgeDragSwitchCheckbox.action = #selector(edgeDragSwitchChanged)
     topEdgeMissionControlCheckbox.target = self
@@ -111,7 +106,6 @@ final class GeneralSettingsViewController: NSViewController {
     formView.addRow(label: nil, control: switchOnAppActivationCheckbox)
     formView.addRow(label: nil, control: ignoreFinderAppActivationCheckbox)
     formView.addRow(label: nil, control: followMovedWindowCheckbox)
-    formView.addRow(label: nil, control: previewCheckbox)
     formView.addRow(label: nil, control: edgeDragSwitchCheckbox)
     formView.addRow(label: nil, control: topEdgeMissionControlCheckbox)
     formView.addRow(label: nil, control: carryHeldWindowCheckbox)
@@ -174,8 +168,6 @@ final class GeneralSettingsViewController: NSViewController {
     ignoreFinderAppActivationCheckbox.state = (defaults.object(forKey: "ignoreFinderAppActivation") as? Bool ?? true) ? .on : .off
     ignoreFinderAppActivationCheckbox.isEnabled = switchOnAppActivation
     followMovedWindowCheckbox.state = (defaults.object(forKey: "followMovedWindow") as? Bool ?? true) ? .on : .off
-    previewCheckbox.state = WindowMovePreview.enabled ? .on : .off
-    previewCheckbox.isEnabled = followMovedWindowCheckbox.state == .on
     edgeDragSwitchCheckbox.state = defaults.bool(forKey: "edgeDragSwitch") ? .on : .off
     topEdgeMissionControlCheckbox.state = (defaults.object(forKey: "topEdgeMissionControl") as? Bool ?? true) ? .on : .off
     carryHeldWindowCheckbox.state = (defaults.object(forKey: "carryHeldWindow") as? Bool ?? true) ? .on : .off
@@ -239,12 +231,6 @@ final class GeneralSettingsViewController: NSViewController {
 
   @objc private func followMovedWindowChanged(_ sender: NSButton) {
     defaults.set(sender.state == .on, forKey: "followMovedWindow")
-    previewCheckbox.isEnabled = sender.state == .on
-  }
-
-  @objc private func previewChanged(_ sender: NSButton) {
-    defaults.set(sender.state == .on, forKey: WindowMovePreview.setting)
-    WindowMovePreview.requestAccessIfNeeded()
   }
 
   @objc private func edgeDragSwitchChanged(_ sender: NSButton) {

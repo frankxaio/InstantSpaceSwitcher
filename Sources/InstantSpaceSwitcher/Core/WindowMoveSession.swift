@@ -31,14 +31,6 @@ struct WindowMoveSession {
     requestedAt = now
   }
 
-  // Capture is asynchronous. Until the gesture is posted we can still
-  // replace its destination without starting another Space switch.
-  mutating func destinationAfterCapture(now: TimeInterval) -> UInt32 {
-    sent = requested
-    sentAt = now
-    return requested
-  }
-
   mutating func advance(current: UInt32, now: TimeInterval) -> Step {
     if let sent {
       // A prediction or an intermediate notification is not a landing.
