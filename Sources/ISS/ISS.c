@@ -147,6 +147,7 @@ static bool load_space_info_for_display(ISSSpaceInfo *info, bool useCursorDispla
 static bool iss_perform_switch_gesture(ISSDirection direction, double velocity);
 static bool iss_should_block_switch(const ISSSpaceInfo *info, ISSDirection direction);
 static bool move_window_to_space_index(uint32_t windowID, unsigned int targetIndex);
+static bool perform_window_move(uint32_t windowID, unsigned int targetIndex, bool follow, bool focusNow);
 static void schedule_focus_window(uint32_t windowID, unsigned int targetIndex, CGSSpaceID space);
 static void cancel_pending_focus(void);
 static void handle_edge_drag_switch(uint32_t windowID, ISSDirection direction);
@@ -745,6 +746,13 @@ static bool switch_to_target(const ISSSpaceInfo *info, unsigned int currentIndex
     cancel_pending_focus();
 
     uint32_t carriedWindow = allowCarry ? iss_drag_get_carried_window() : 0;
+    if (carriedWindow != 0 && gestureSpeed >= kInstantSpeedThreshold &&
+        iss_bridged_space_switch_available() &&
+        perform_window_move(carriedWindow, targetIndex, true, false)) {
+        iss_drag_mark_window_moved(carriedWindow);
+        return true;
+    }
+
     bool didMoveCarried = false;
     if (carriedWindow != 0) {
         didMoveCarried = move_window_to_space_index(carriedWindow, targetIndex);
@@ -1279,7 +1287,7 @@ ISSWindowTransferStatus iss_update_window_transfer(void) {
     return ISSTransferIdle;
 }
 
-static bool perform_window_move(uint32_t windowID, unsigned int targetIndex, bool follow) {
+static bool perform_window_move(uint32_t windowID, unsigned int targetIndex, bool follow, bool focusNow) {
     if (windowID == 0 || !iss_bridged_available() || !cgs_symbols_available()) {
         return false;
     }
@@ -1342,6 +1350,7 @@ static bool perform_window_move(uint32_t windowID, unsigned int targetIndex, boo
     CGSSpaceID targetSpaceID = 0;
     int targetSpaceType = 0;
     bool foundTarget = false;
+    CFMutableArrayRef displaySpaceIDs = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
 
     if (targetDisplay) {
         CFArrayRef spaces = (CFArrayRef)CFDictionaryGetValue(targetDisplay, CFSTR("Spaces"));
@@ -1357,6 +1366,9 @@ static bool perform_window_move(uint32_t windowID, unsigned int targetIndex, boo
                     !CFNumberGetValue(idNum, kCFNumberSInt64Type, &cid)) {
                     continue;
                 }
+                CFNumberRef val = CFNumberCreate(NULL, kCFNumberSInt64Type, &cid);
+                CFArrayAppendValue(displaySpaceIDs, val);
+                CFRelease(val);
                 if (idx == targetIndex) {
                     targetSpaceID = cid;
                     CFNumberRef typeNum = (CFNumberRef)CFDictionaryGetValue(spaceDict, CFSTR("type"));
@@ -1364,7 +1376,6 @@ static bool perform_window_move(uint32_t windowID, unsigned int targetIndex, boo
                         CFNumberGetValue(typeNum, kCFNumberIntType, &targetSpaceType);
                     }
                     foundTarget = true;
-                    break;
                 }
                 idx++;
             }
@@ -1381,26 +1392,44 @@ static bool perform_window_move(uint32_t windowID, unsigned int targetIndex, boo
             success = iss_bridged_move_window(windowID, targetSpaceID);
         } else {
             CFStringRef display = CFDictionaryGetValue(targetDisplay, CFSTR("Display Identifier"));
-            ISSSpaceInfo info;
             if (display && CFGetTypeID(display) == CFStringGetTypeID() &&
-                &CGSManagedDisplayGetCurrentSpace != NULL && iss_get_space_info(&info)) {
-                CFStringRef cursorDisplay = CFStringCreateWithCString(NULL, info.displayID, kCFStringEncodingUTF8);
-                if (CFEqual(cursorDisplay, display) &&
-                    switch_to_target(&info, effective_index(&info), targetIndex, false)) {
-                    transfer = (WindowTransfer){windowID, targetIndex, targetSpaceID,
-                                                CFRetain(display), now_ns()};
-                    success = iss_update_window_transfer() != ISSTransferCancelled;
+                gestureSpeed >= kInstantSpeedThreshold &&
+                iss_bridged_space_switch_available()) {
+                cancel_pending_focus();
+                if (iss_bridged_move_window_and_activate_space(windowID, display, targetSpaceID, displaySpaceIDs)) {
+                    char displayKey[128] = {0};
+                    CFStringGetCString(display, displayKey, sizeof(displayKey), kCFStringEncodingUTF8);
+                    lastGestureTime = now_ns();
+                    set_prediction(displayKey, targetIndex);
+                    if (focusNow) {
+                        schedule_focus_window(windowID, targetIndex, targetSpaceID);
+                    }
+                    if (switchCallback) { switchCallback(targetIndex); }
+                    success = true;
                 }
-                CFRelease(cursorDisplay);
+            } else {
+                ISSSpaceInfo info;
+                if (display && CFGetTypeID(display) == CFStringGetTypeID() &&
+                    iss_get_space_info(&info)) {
+                    CFStringRef cursorDisplay = CFStringCreateWithCString(NULL, info.displayID, kCFStringEncodingUTF8);
+                    if (CFEqual(cursorDisplay, display) &&
+                        iss_bridged_move_window(windowID, targetSpaceID) &&
+                        switch_to_target(&info, effective_index(&info), targetIndex, false)) {
+                        schedule_focus_window(windowID, targetIndex, targetSpaceID);
+                        success = true;
+                    }
+                    CFRelease(cursorDisplay);
+                }
             }
         }
     }
+    CFRelease(displaySpaceIDs);
     CFRelease(displays);
     return success;
 }
 
 static bool move_window_to_space_index(uint32_t windowID, unsigned int targetIndex) {
-    return perform_window_move(windowID, targetIndex, false);
+    return perform_window_move(windowID, targetIndex, false, false);
 }
 
 static void handle_drag_release_focus(uint32_t windowID) {
@@ -1442,7 +1471,7 @@ static void handle_edge_drag_switch(uint32_t windowID, ISSDirection direction) {
 bool iss_move_window_to_index(uint32_t windowID, unsigned int targetIndex, bool followWindow) {
     iss_cancel_window_transfer();
     cancel_pending_focus();
-    return perform_window_move(windowID, targetIndex, followWindow);
+    return perform_window_move(windowID, targetIndex, followWindow, followWindow);
 }
 
 void iss_set_edge_drag_enabled(bool enabled) {
