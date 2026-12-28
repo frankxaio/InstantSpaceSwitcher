@@ -42,8 +42,16 @@ static uint32_t movedWindowPendingFocus = 0;
 static CGRect candidateDownFrame = {{0, 0}, {0, 0}};
 static CGPoint candidateDownCursor = {0, 0};
 static bool isDraggingWindow = false;
+static bool isTitlebarHoldConfirmed = false;
 static CFAbsoluteTime lastDragPollTime = 0;
 static int dragPollMisses = 0;
+
+// Cached display geometry for the current drag
+static bool hasCachedDisplay = false;
+static CGRect cachedDisplayBounds = {{0, 0}, {0, 0}};
+static bool cachedHasLeftNeighbor = false;
+static bool cachedHasRightNeighbor = false;
+static bool cachedHasTopNeighbor = false;
 
 // Edge dwell timer state
 static CFRunLoopTimerRef edgeTimer = NULL;
@@ -103,8 +111,14 @@ static void reset_drag_state(void) {
     candidateWindow = 0;
     movedWindowPendingFocus = 0;
     isDraggingWindow = false;
+    isTitlebarHoldConfirmed = false;
     lastDragPollTime = 0;
     dragPollMisses = 0;
+    hasCachedDisplay = false;
+    cachedDisplayBounds = CGRectZero;
+    cachedHasLeftNeighbor = false;
+    cachedHasRightNeighbor = false;
+    cachedHasTopNeighbor = false;
 }
 
 static bool any_drag_feature_enabled(void) {
@@ -209,44 +223,48 @@ static bool has_adjacent_display(CGDirectDisplayID currentDisplay, CGPoint probe
     return false;
 }
 
-static bool cursor_edge_direction(CGPoint cursor, double inset, ISSDirection *outDir) {
+static bool update_cached_display(CGPoint cursor) {
+    if (hasCachedDisplay && CGRectContainsPoint(cachedDisplayBounds, cursor)) {
+        return true;
+    }
     CGDirectDisplayID display = 0;
     uint32_t count = 0;
     if (CGGetDisplaysWithPoint(cursor, 1, &display, &count) != kCGErrorSuccess || count == 0) {
+        hasCachedDisplay = false;
+        return false;
+    }
+    CGRect bounds = CGDisplayBounds(display);
+    double midY = bounds.origin.y + bounds.size.height * 0.5;
+    double midX = bounds.origin.x + bounds.size.width * 0.5;
+    cachedDisplayBounds = bounds;
+    cachedHasLeftNeighbor = has_adjacent_display(display, CGPointMake(bounds.origin.x - 10.0, midY));
+    cachedHasRightNeighbor = has_adjacent_display(display, CGPointMake(bounds.origin.x + bounds.size.width + 10.0, midY));
+    cachedHasTopNeighbor = has_adjacent_display(display, CGPointMake(midX, bounds.origin.y - 10.0));
+    hasCachedDisplay = true;
+    return true;
+}
+
+static bool cursor_edge_direction(CGPoint cursor, double inset, ISSDirection *outDir) {
+    if (!update_cached_display(cursor)) {
         return false;
     }
 
-    CGRect bounds = CGDisplayBounds(display);
-    if (cursor.x <= bounds.origin.x + inset) {
-        CGPoint probe = CGPointMake(bounds.origin.x - 10.0, cursor.y);
-        if (!has_adjacent_display(display, probe)) {
-            *outDir = ISSDirectionLeft;
-            return true;
-        }
-    } else if (cursor.x >= bounds.origin.x + bounds.size.width - inset) {
-        CGPoint probe = CGPointMake(bounds.origin.x + bounds.size.width + 10.0, cursor.y);
-        if (!has_adjacent_display(display, probe)) {
-            *outDir = ISSDirectionRight;
-            return true;
-        }
+    if (cursor.x <= cachedDisplayBounds.origin.x + inset && !cachedHasLeftNeighbor) {
+        *outDir = ISSDirectionLeft;
+        return true;
+    }
+    if (cursor.x >= cachedDisplayBounds.origin.x + cachedDisplayBounds.size.width - inset && !cachedHasRightNeighbor) {
+        *outDir = ISSDirectionRight;
+        return true;
     }
     return false;
 }
 
 static bool cursor_at_top_edge(CGPoint cursor, double inset) {
-    CGDirectDisplayID display = 0;
-    uint32_t count = 0;
-    if (CGGetDisplaysWithPoint(cursor, 1, &display, &count) != kCGErrorSuccess || count == 0) {
+    if (!update_cached_display(cursor)) {
         return false;
     }
-    CGRect bounds = CGDisplayBounds(display);
-    if (cursor.y <= bounds.origin.y + inset) {
-        CGPoint probe = CGPointMake(cursor.x, bounds.origin.y - 10.0);
-        if (!has_adjacent_display(display, probe)) {
-            return true;
-        }
-    }
-    return false;
+    return cursor.y <= cachedDisplayBounds.origin.y + inset && !cachedHasTopNeighbor;
 }
 
 static void top_edge_timer_fired(CFRunLoopTimerRef timer, void *info) {
@@ -357,7 +375,7 @@ static void arm_edge_timer(ISSDirection direction) {
     }
 }
 
-static bool confirm_window_is_dragging(CGPoint cursor) {
+static bool confirm_window_is_dragging(CGPoint cursor, bool forcePoll) {
     if (isDraggingWindow) return true;
     if (!candidateValid || candidateWindow == 0) return false;
 
@@ -365,7 +383,7 @@ static bool confirm_window_is_dragging(CGPoint cursor) {
     if (cursorMove < kDragConfirmMinMove) return false;
 
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - lastDragPollTime < kDragPollMinInterval) return false;
+    if (!forcePoll && now - lastDragPollTime < kDragPollMinInterval) return false;
     lastDragPollTime = now;
 
     CGRect currentFrame = CGRectZero;
@@ -484,9 +502,13 @@ static CGEventRef mouseTapCallback(CGEventTapProxy proxy, CGEventType type,
         needsWindowLookup = true;
     } else if (type == kCGEventLeftMouseDragged) {
         if ((!edgeDragEnabled && !topEdgeDragEnabled && !carryHeldWindowEnabled) ||
-            topEdgeTriggeredThisDrag || !resolve_candidate()) return event;
+            topEdgeTriggeredThisDrag) return event;
         CGPoint loc = CGEventGetLocation(event);
-        if (!confirm_window_is_dragging(loc)) {
+        if (!isDraggingWindow &&
+            hypot(loc.x - candidateDownCursor.x, loc.y - candidateDownCursor.y) < kDragConfirmMinMove) {
+            return event;
+        }
+        if (!resolve_candidate() || !confirm_window_is_dragging(loc, false)) {
             return event;
         }
         if (topEdgeDragEnabled && !topEdgeTriggeredThisDrag) {
@@ -603,7 +625,7 @@ uint32_t iss_drag_get_carried_window(void) {
         reset_drag_state();
         return 0;
     }
-    if (isDraggingWindow) {
+    if (isDraggingWindow || isTitlebarHoldConfirmed) {
         return candidateWindow;
     }
 
@@ -612,7 +634,7 @@ uint32_t iss_drag_get_carried_window(void) {
     CGPoint cursor = CGEventGetLocation(ev);
     CFRelease(ev);
 
-    if (confirm_window_is_dragging(cursor)) {
+    if (confirm_window_is_dragging(cursor, true)) {
         return candidateWindow;
     }
 
@@ -620,6 +642,7 @@ uint32_t iss_drag_get_carried_window(void) {
     if (fabs(cursor.x - candidateDownCursor.x) <= 4.0 &&
         fabs(cursor.y - candidateDownCursor.y) <= 4.0 &&
         point_is_titlebar_drag_area(candidateDownCursor, candidateWindow, candidateDownFrame.origin.y)) {
+        isTitlebarHoldConfirmed = true;
         return candidateWindow;
     }
 

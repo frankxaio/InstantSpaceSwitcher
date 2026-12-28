@@ -32,15 +32,28 @@ final class GlobalEventTapRecorder {
           let recorder = Unmanaged<GlobalEventTapRecorder>.fromOpaque(userInfo)
             .takeUnretainedValue()
 
+          if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = recorder.eventTap {
+              CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+          }
+
           // Handle mouse clicks - cancel recording
           if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
-            recorder.onMouseClick?()
+            let onMouseClick = recorder.onMouseClick
+            DispatchQueue.main.async {
+              onMouseClick?()
+            }
             return nil  // Consume the click
           }
 
           // Handle key presses
           if let nsEvent = NSEvent(cgEvent: event) {
-            recorder.onKeyPress?(nsEvent)
+            let onKeyPress = recorder.onKeyPress
+            DispatchQueue.main.async {
+              onKeyPress?(nsEvent)
+            }
           }
 
           // Consume the event so it doesn't propagate
@@ -55,7 +68,7 @@ final class GlobalEventTapRecorder {
     self.eventTap = eventTap
 
     runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0)
-    CFRunLoopAddSource(CFRunLoopGetCurrent(), runLoopSource, .commonModes)
+    CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
     CGEvent.tapEnable(tap: eventTap, enable: true)
   }
 
@@ -67,7 +80,7 @@ final class GlobalEventTapRecorder {
     }
 
     if let runLoopSource = runLoopSource {
-      CFRunLoopRemoveSource(CFRunLoopGetCurrent(), runLoopSource, .commonModes)
+      CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
       self.runLoopSource = nil
     }
 

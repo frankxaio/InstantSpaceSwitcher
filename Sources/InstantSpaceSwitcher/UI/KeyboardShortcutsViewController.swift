@@ -9,8 +9,6 @@ private class RecordingView: NSView {
 final class KeyboardShortcutsViewController: NSViewController {
   private let store = HotkeyStore.shared
   private var cancellables = Set<AnyCancellable>()
-  private var recordingIdentifier: HotkeyIdentifier?
-  private var recordingButton: NSButton?
 
   private let tableView = NSTableView()
   private let scrollView = NSScrollView()
@@ -95,49 +93,8 @@ final class KeyboardShortcutsViewController: NSViewController {
   }
 
   private func bindStore() {
-    store.$leftHotkey.receive(on: RunLoop.main).sink { [weak self] _ in self?.loadShortcuts() }
-      .store(in: &cancellables)
-    store.$rightHotkey.receive(on: RunLoop.main).sink { [weak self] _ in self?.loadShortcuts() }
-      .store(in: &cancellables)
-    store.$space1Hotkey.receive(on: RunLoop.main).sink { [weak self] _ in self?.loadShortcuts() }
-      .store(in: &cancellables)
-    store.$space2Hotkey.receive(on: RunLoop.main).sink { [weak self] _ in self?.loadShortcuts() }
-      .store(in: &cancellables)
-    store.$space3Hotkey.receive(on: RunLoop.main).sink { [weak self] _ in self?.loadShortcuts() }
-      .store(in: &cancellables)
-    store.$space4Hotkey.receive(on: RunLoop.main).sink { [weak self] _ in self?.loadShortcuts() }
-      .store(in: &cancellables)
-    store.$space5Hotkey.receive(on: RunLoop.main).sink { [weak self] _ in self?.loadShortcuts() }
-      .store(in: &cancellables)
-    store.$space6Hotkey.receive(on: RunLoop.main).sink { [weak self] _ in self?.loadShortcuts() }
-      .store(in: &cancellables)
-    store.$space7Hotkey.receive(on: RunLoop.main).sink { [weak self] _ in self?.loadShortcuts() }
-      .store(in: &cancellables)
-    store.$space8Hotkey.receive(on: RunLoop.main).sink { [weak self] _ in self?.loadShortcuts() }
-      .store(in: &cancellables)
-    store.$space9Hotkey.receive(on: RunLoop.main).sink { [weak self] _ in self?.loadShortcuts() }
-      .store(in: &cancellables)
-    store.$space10Hotkey.receive(on: RunLoop.main).sink { [weak self] _ in self?.loadShortcuts() }
-      .store(in: &cancellables)
-    store.$space11Hotkey.receive(on: RunLoop.main).sink { [weak self] _ in self?.loadShortcuts() }
-      .store(in: &cancellables)
-    store.$space12Hotkey.receive(on: RunLoop.main).sink { [weak self] _ in self?.loadShortcuts() }
-      .store(in: &cancellables)
-    store.$space13Hotkey.receive(on: RunLoop.main).sink { [weak self] _ in self?.loadShortcuts() }
-      .store(in: &cancellables)
-    store.$space14Hotkey.receive(on: RunLoop.main).sink { [weak self] _ in self?.loadShortcuts() }
-      .store(in: &cancellables)
-    store.$space15Hotkey.receive(on: RunLoop.main).sink { [weak self] _ in self?.loadShortcuts() }
-      .store(in: &cancellables)
-    store.$space16Hotkey.receive(on: RunLoop.main).sink { [weak self] _ in self?.loadShortcuts() }
-      .store(in: &cancellables)
-    store.$spaceLastSpaceHotkey.receive(on: RunLoop.main).sink { [weak self] _ in self?.loadShortcuts() }
-      .store(in: &cancellables)
-    store.$moveToSpaceHotkeys.receive(on: RunLoop.main).sink { [weak self] _ in self?.loadShortcuts() }
-      .store(in: &cancellables)
-    store.$hideOthersInCurrentSpaceHotkey.receive(on: RunLoop.main).sink { [weak self] _ in self?.loadShortcuts() }
-      .store(in: &cancellables)
-    store.$enabledStates.receive(on: RunLoop.main).sink { [weak self] _ in self?.loadShortcuts() }
+    store.objectWillChange.debounce(for: .zero, scheduler: RunLoop.main)
+      .sink { [weak self] in self?.loadShortcuts() }
       .store(in: &cancellables)
   }
 }
@@ -245,9 +202,6 @@ extension KeyboardShortcutsViewController: NSTableViewDelegate {
 
     let identifier = shortcuts[row].identifier
     store.setEnabled(sender.state == .on, for: identifier)
-    
-    shortcuts[row].isEnabled = sender.state == .on
-    tableView.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integersIn: 0..<tableView.numberOfColumns))
   }
 
   private func handleRecordingResult(

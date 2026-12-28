@@ -121,6 +121,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     updateMenuState(rebuild: rebuild, previousIndex: previous?.currentIndex)
   }
 
+  func updateCurrentIndex(_ index: UInt32) {
+    guard var info = cachedSpaceInfo, index < info.spaceCount, info.currentIndex != index else {
+      return
+    }
+    info.currentIndex = index
+    updateWithSpaceInfo(info)
+  }
+
   func scheduleRefresh(after delay: TimeInterval) {
     refreshWorkItem?.cancel()
     let item = DispatchWorkItem { [weak self] in
@@ -143,8 +151,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     if rebuild {
       updateSpacesMenuItems()
     } else if let menu = spacesMenuItem?.submenu, let old = previousIndex, let info = cachedSpaceInfo {
-      menu.item(at: Int(old))?.state = .off
-      menu.item(at: Int(info.currentIndex))?.state = .on
+      let oldIdx = Int(old)
+      let newIdx = Int(info.currentIndex)
+      if oldIdx >= 0 && oldIdx < menu.numberOfItems {
+        menu.item(at: oldIdx)?.state = .off
+      }
+      if newIdx >= 0 && newIdx < menu.numberOfItems {
+        menu.item(at: newIdx)?.state = .on
+      }
     }
     updateStatusItemAppearance()
   }

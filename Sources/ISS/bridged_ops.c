@@ -486,13 +486,78 @@ void iss_bridged_carry_space_release(uint32_t windowID,
     objc_autoreleasePoolPop(pool);
 }
 
+static void append_space_id(CFMutableArrayRef array, uint64_t spaceID) {
+    CFNumberRef num = CFNumberCreate(NULL, kCFNumberSInt64Type, &spaceID);
+    if (num) {
+        CFArrayAppendValue(array, num);
+        CFRelease(num);
+    }
+}
+
+bool iss_bridged_activate_space(uint64_t currentDisplaySpaceID,
+                                CFStringRef displayID,
+                                uint64_t spaceID,
+                                const uint64_t *displaySpaceIDs,
+                                size_t displaySpaceCount) {
+    if (!iss_bridged_space_switch_available() || !displayID || spaceID == 0) {
+        return false;
+    }
+    void *pool = objc_autoreleasePoolPush();
+
+    CFNumberRef target = CFNumberCreate(NULL, kCFNumberSInt64Type, &spaceID);
+    CFArrayRef shown = CFArrayCreate(NULL, (const void **)&target, 1, &kCFTypeArrayCallBacks);
+    CFRelease(target);
+
+    CFMutableArrayRef toHide = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    if (currentDisplaySpaceID != 0 && currentDisplaySpaceID != spaceID) {
+        append_space_id(toHide, currentDisplaySpaceID);
+    } else if (displaySpaceIDs) {
+        for (size_t i = 0; i < displaySpaceCount; i++) {
+            uint64_t sid = displaySpaceIDs[i];
+            if (sid != 0 && sid != spaceID) {
+                append_space_id(toHide, sid);
+            }
+        }
+    }
+
+    bool hasHide = CFArrayGetCount(toHide) > 0;
+    id show = create_with_array(&showSpacesOp, shown);
+    id hide = hasHide ? create_with_array(&hideSpacesOp, toHide) : nil;
+    id setCurrent = create_with_object_and_space(&setCurrentSpaceOp, displayID, spaceID);
+    id fence = hasSyncFence ? create_with_object(&getCurrentSpaceOp, displayID) : nil;
+
+    CFRelease(shown);
+    CFRelease(toHide);
+
+    bool requiredOK = show && setCurrent && (!hasHide || hide);
+    if (requiredOK) {
+        perform_and_release(show);
+        if (hide) perform_and_release(hide);
+        perform_and_release(setCurrent);
+        if (fence) {
+            (void)((id (*)(id, SEL))objc_msgSend)(fence, selPerform);
+            release_operation(fence);
+        }
+    } else {
+        release_operation(show);
+        release_operation(hide);
+        release_operation(setCurrent);
+        release_operation(fence);
+    }
+
+    objc_autoreleasePoolPop(pool);
+    return requiredOK;
+}
+
 bool iss_bridged_move_window_and_activate_space(uint32_t windowID,
-                                                uint64_t sourceSpaceID,
+                                                const uint64_t *removeSpaceIDs,
+                                                size_t removeSpaceCount,
                                                 uint64_t currentDisplaySpaceID,
                                                 CFStringRef displayID,
                                                 uint64_t spaceID,
-                                                CFArrayRef displaySpaceIDs) {
-    if (!iss_bridged_space_switch_available() || !displayID || !displaySpaceIDs) {
+                                                const uint64_t *displaySpaceIDs,
+                                                size_t displaySpaceCount) {
+    if (!iss_bridged_space_switch_available() || !displayID || spaceID == 0) {
         return false;
     }
     void *pool = objc_autoreleasePoolPush();
@@ -503,33 +568,36 @@ bool iss_bridged_move_window_and_activate_space(uint32_t windowID,
 
     CFNumberRef target = CFNumberCreate(NULL, kCFNumberSInt64Type, &spaceID);
     CFArrayRef shown = CFArrayCreate(NULL, (const void **)&target, 1, &kCFTypeArrayCallBacks);
+    CFRelease(target);
+
     CFMutableArrayRef toHide = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
     if (currentDisplaySpaceID != 0 && currentDisplaySpaceID != spaceID) {
-        CFNumberRef cur = CFNumberCreate(NULL, kCFNumberSInt64Type, &currentDisplaySpaceID);
-        CFArrayAppendValue(toHide, cur);
-        CFRelease(cur);
-    } else {
-        for (CFIndex i = 0; i < CFArrayGetCount(displaySpaceIDs); i++) {
-            CFNumberRef value = (CFNumberRef)CFArrayGetValueAtIndex(displaySpaceIDs, i);
-            if (!CFEqual(value, target)) {
-                CFArrayAppendValue(toHide, value);
+        append_space_id(toHide, currentDisplaySpaceID);
+    } else if (displaySpaceIDs) {
+        for (size_t i = 0; i < displaySpaceCount; i++) {
+            uint64_t sid = displaySpaceIDs[i];
+            if (sid != 0 && sid != spaceID) {
+                append_space_id(toHide, sid);
             }
         }
     }
+
     CFMutableArrayRef toRemove = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
-    if (sourceSpaceID != 0 && sourceSpaceID != spaceID) {
-        CFNumberRef src = CFNumberCreate(NULL, kCFNumberSInt64Type, &sourceSpaceID);
-        CFArrayAppendValue(toRemove, src);
-        CFRelease(src);
-    } else {
-        for (CFIndex i = 0; i < CFArrayGetCount(displaySpaceIDs); i++) {
-            CFNumberRef value = (CFNumberRef)CFArrayGetValueAtIndex(displaySpaceIDs, i);
-            if (!CFEqual(value, target)) {
-                CFArrayAppendValue(toRemove, value);
+    if (removeSpaceIDs && removeSpaceCount > 0) {
+        for (size_t i = 0; i < removeSpaceCount; i++) {
+            uint64_t sid = removeSpaceIDs[i];
+            if (sid != 0 && sid != spaceID) {
+                append_space_id(toRemove, sid);
+            }
+        }
+    } else if (displaySpaceIDs) {
+        for (size_t i = 0; i < displaySpaceCount; i++) {
+            uint64_t sid = displaySpaceIDs[i];
+            if (sid != 0 && sid != spaceID) {
+                append_space_id(toRemove, sid);
             }
         }
     }
-    CFRelease(target);
 
     bool hasHide = CFArrayGetCount(toHide) > 0;
     bool hasRemove = CFArrayGetCount(toRemove) > 0;

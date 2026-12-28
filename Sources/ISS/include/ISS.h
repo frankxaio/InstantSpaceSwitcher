@@ -50,6 +50,17 @@ bool iss_get_space_info(ISSSpaceInfo *info);
 bool iss_get_menubar_space_info(ISSSpaceInfo *info);
 
 /**
+ * @brief Retrieves the current space info for a specific display UUID.
+ */
+bool iss_get_space_info_for_display(const char *displayID, ISSSpaceInfo *info);
+
+/**
+ * @brief Retrieves the current space info for the display containing windowID,
+ *        falling back to the cursor display if unavailable.
+ */
+bool iss_get_space_info_for_window(uint32_t windowID, ISSSpaceInfo *info);
+
+/**
  * @brief Determines if a move in the given direction is allowed for the info.
  * @param info Space info snapshot.
  * @param direction Desired direction to move.
@@ -63,6 +74,29 @@ bool iss_can_move(ISSSpaceInfo info, ISSDirection direction);
  * @return true if the request succeeded (already on target or switches posted)
  */
 bool iss_switch_to_index(unsigned int targetIndex);
+
+/**
+ * @brief Attempts to switch directly to the provided space index without
+ *        restoring focus to the topmost window on the destination space.
+ */
+bool iss_switch_to_index_without_focus(unsigned int targetIndex);
+
+/**
+ * @brief Returns true if the most recent successful switch completed
+ *        synchronously via direct SkyLight bridge operations.
+ */
+bool iss_last_switch_was_sync(void);
+
+/**
+ * @brief Fast check returning true if pid has a visible normal window on the
+ *        cursor's display (zero CGS IPC when no Dock swipe is in flight).
+ */
+bool iss_is_app_visible_on_cursor_display(pid_t pid);
+
+/**
+ * @brief Clears cached carry-space state after display reconfiguration or wake.
+ */
+void iss_handle_display_or_wake_change(void);
 
 /**
  * @brief Enables or disables interception of trackpad horizontal swipe gestures.

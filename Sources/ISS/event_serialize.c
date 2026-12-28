@@ -57,7 +57,13 @@ static const uint32_t kIOHIDEventTypeFluidTouchGesture = 23;
 static const uint16_t kIOHIDGestureFlavorDockPrimary = 3;
 
 static int32_t iss_double_to_fixed1616(double val) {
-    int32_t fixed = (int32_t)(val * 65536.0);
+    double scaled = val * 65536.0;
+    if (scaled > (double)INT32_MAX) {
+        scaled = (double)INT32_MAX;
+    } else if (scaled < (double)INT32_MIN) {
+        scaled = (double)INT32_MIN;
+    }
+    int32_t fixed = (int32_t)scaled;
     if (fixed == 0 && val != 0.0) {
         return val > 0.0 ? 1 : -1;
     }

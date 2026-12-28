@@ -3,6 +3,7 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
 
@@ -76,14 +77,25 @@ void iss_bridged_carry_space_release(uint32_t windowID,
 void iss_bridged_carry_space_cleanup_orphaned(void);
 
 /**
+ * @brief Activates spaceID directly via SkyLight bridged ops without moving windows.
+ */
+bool iss_bridged_activate_space(uint64_t currentDisplaySpaceID,
+                                CFStringRef displayID,
+                                uint64_t spaceID,
+                                const uint64_t *displaySpaceIDs,
+                                size_t displaySpaceCount);
+
+/**
  * @brief Switches instantaneously while keeping windowID attached to both
  * spaces so it does not disappear during the transition.
  */
 bool iss_bridged_move_window_and_activate_space(uint32_t windowID,
-                                                uint64_t sourceSpaceID,
+                                                const uint64_t *removeSpaceIDs,
+                                                size_t removeSpaceCount,
                                                 uint64_t currentDisplaySpaceID,
                                                 CFStringRef displayID,
                                                 uint64_t spaceID,
-                                                CFArrayRef displaySpaceIDs);
+                                                const uint64_t *displaySpaceIDs,
+                                                size_t displaySpaceCount);
 
 #endif /* BRIDGED_OPS_H */

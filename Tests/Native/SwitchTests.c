@@ -5,12 +5,55 @@
 #include "window_drag.h"
 #include "bridged_ops.h"
 
-static unsigned int posts, carryChecks, moves, removes, carryReleases;
+static unsigned int posts, carryChecks, moves, removes, carryReleases, syncActivates;
 static uint64_t activeSpace, visibleSpace, visibleSpace2;
-static uint64_t lastRemovedSpace, lastCarrySpace;
+static uint64_t lastRemovedSpace, lastCarrySpace, lastActivatedSpace;
 static uint32_t lastCarryWin;
 static bool lastCarryDestroy;
 static unsigned int currentQueries;
+static bool fakeBridgedSwitchAvailable = false;
+static bool fakeRaiseTimeout = false;
+static bool fake_bridged_space_switch_available(void) {
+    return fakeBridgedSwitchAvailable;
+}
+static bool record_activate_space(uint64_t currentDisplaySpaceID,
+                                  CFStringRef displayID,
+                                  uint64_t spaceID,
+                                  const uint64_t *displaySpaceIDs,
+                                  size_t displaySpaceCount) {
+    (void)currentDisplaySpaceID;
+    (void)displayID;
+    (void)displaySpaceIDs;
+    (void)displaySpaceCount;
+    lastActivatedSpace = spaceID;
+    syncActivates++;
+    return true;
+}
+static AXError fake_ax_set_timeout(AXUIElementRef element, float timeoutInSeconds) {
+    if (fakeRaiseTimeout) {
+        (void)element;
+        (void)timeoutInSeconds;
+        return kAXErrorSuccess;
+    }
+    return AXUIElementSetMessagingTimeout(element, timeoutInSeconds);
+}
+static AXError fake_ax_perform_action(AXUIElementRef element, CFStringRef action) {
+    if (fakeRaiseTimeout) {
+        (void)element;
+        (void)action;
+        return kAXErrorCannotComplete;
+    }
+    return AXUIElementPerformAction(element, action);
+}
+static AXError fake_ax_set_attr(AXUIElementRef element, CFStringRef attr, CFTypeRef value) {
+    if (fakeRaiseTimeout) {
+        (void)element;
+        (void)attr;
+        (void)value;
+        return kAXErrorCannotComplete;
+    }
+    return AXUIElementSetAttributeValue(element, attr, value);
+}
 static bool record_move(uint32_t window, uint64_t space) {
     assert(window == 42 && space == 30 && (visibleSpace ? visibleSpace : activeSpace) == 30);
     moves++;
@@ -41,6 +84,11 @@ static uint32_t no_carry(void) { carryChecks++; return 0; }
 #define iss_bridged_move_window record_move
 #define iss_bridged_remove_window_from_spaces record_remove
 #define iss_bridged_carry_space_release record_carry_release
+#define iss_bridged_space_switch_available fake_bridged_space_switch_available
+#define iss_bridged_activate_space record_activate_space
+#define AXUIElementSetMessagingTimeout fake_ax_set_timeout
+#define AXUIElementPerformAction fake_ax_perform_action
+#define AXUIElementSetAttributeValue fake_ax_set_attr
 #define CGEventSourceSecondsSinceLastEventType(state, event) 10.0
 #define iss_drag_get_carried_window no_carry
 #include "ISS.c"
@@ -317,6 +365,125 @@ int main(void) {
     destroy_carry_space();
     assert(carryReleases == 5 && lastCarryWin == 42 && lastCarrySpace == 777 && lastCarryDestroy);
     assert(carry.carrySpaceID == 0 && reusableCarrySpaceID == 0);
+
+    // 6. Direct SkyLight switch_to_target_with_snapshot() tests.
+    fakeBridgedSwitchAvailable = true;
+    gestureSpeed = kInstantSpeedThreshold;
+    lastGestureTime = 0;
+    posts = 0;
+    syncActivates = 0;
+    lastActivatedSpace = 0;
+    set_prediction("test", 5);
+
+    ISSSpaceSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.info = (ISSSpaceInfo){.currentIndex = 0, .spaceCount = 3, .displayID = "test"};
+    snap.spaceIDs[0] = 100; snap.spaceTypes[0] = 0;
+    snap.spaceIDs[1] = 200; snap.spaceTypes[1] = 0;
+    snap.spaceIDs[2] = 300; snap.spaceTypes[2] = 1; // fullscreen space
+    snap.spaceIDCount = 3;
+    snap.currentSpaceID = 100;
+    snap.currentSpaceType = 0;
+    snap.displayCount = 1;
+    snap.displayIDRef = (CFStringRef)CFRetain(CFSTR("test"));
+
+    assert(switch_to_target_with_snapshot(&snap.info, &snap, 0, 1, false, false));
+    assert(syncActivates == 1 && lastActivatedSpace == 200 && posts == 0);
+    assert(iss_last_switch_was_sync());
+    assert(lastGestureTime == 0);
+    assert(!get_prediction("test", &index));
+
+    // Fullscreen target falls back to Dock swipe gesture.
+    assert(switch_to_target_with_snapshot(&snap.info, &snap, 0, 2, false, false));
+    assert(syncActivates == 1 && posts == eventsPerStep * 2);
+    assert(!iss_last_switch_was_sync());
+
+    // Non-instant velocity falls back to Dock swipe gesture.
+    lastGestureTime = 0;
+    posts = 0;
+    gestureSpeed = 50.0;
+    assert(switch_to_target_with_snapshot(&snap.info, &snap, 0, 1, false, false));
+    assert(syncActivates == 1 && posts == eventsPerStep);
+    assert(!iss_last_switch_was_sync());
+    gestureSpeed = kInstantSpeedThreshold;
+    lastGestureTime = 0;
+    fakeBridgedSwitchAvailable = false;
+    release_space_snapshot(&snap);
+
+    // 7. Synthetic gesture marker matching and real trackpad event rejection.
+    syntheticEventsToPassThrough = 2;
+    swipeTracking = true;
+    CGEventRef realSwipe = CGEventCreate(NULL);
+    CGEventSetIntegerValueField(realSwipe, kCGSEventTypeField, kCGSEventDockControl);
+    CGEventSetDoubleValueField(realSwipe, kCGEventGestureSwipeProgress, 0.05);
+    CGEventSetDoubleValueField(realSwipe, kCGEventGestureSwipePositionX, 0.5);
+    assert(!is_synthetic_gesture_event(realSwipe, kCGSEventDockControl));
+    CFRelease(realSwipe);
+
+    CGEventRef markedSwipe = CGEventCreate(NULL);
+    CGEventSetIntegerValueField(markedSwipe, kCGSEventTypeField, kCGSEventDockControl);
+    CGEventSetIntegerValueField(markedSwipe, kCGEventSourceUserData, kSyntheticEventMarker);
+    CGEventSetDoubleValueField(markedSwipe, kCGEventGestureSwipeProgress, 0.05);
+    assert(is_synthetic_gesture_event(markedSwipe, kCGSEventDockControl));
+    CFRelease(markedSwipe);
+    syntheticEventsToPassThrough = 0;
+    swipeTracking = false;
+
+    // 8. CarryElevation releases cleanly on 2 consecutive AX timeouts and frees cached AX elements.
+    fakeRaiseTimeout = true;
+    carryReleases = 0;
+    carry = (CarryElevation){42, 888, 30, now_ns(), 0, 0, true, 1234,
+                             AXUIElementCreateSystemWide(), AXUIElementCreateSystemWide(), 0};
+    update_carry_elevation();
+    assert(carryReleases == 0 && carry.consecutiveTimeouts == 1 &&
+           carry.cachedApp == NULL && carry.cachedWin == NULL);
+    carry.cachedApp = AXUIElementCreateSystemWide();
+    carry.cachedWin = AXUIElementCreateSystemWide();
+    update_carry_elevation();
+    assert(carryReleases == 1 && lastCarryWin == 42 && lastCarrySpace == 888 && !lastCarryDestroy);
+    assert(carry.carrySpaceID == 0 && carry.cachedApp == NULL && carry.cachedWin == NULL);
+    fakeRaiseTimeout = false;
+
+    // 9. Extreme velocities are clamped cleanly to fixed 16.16 INT32 bounds.
+    for (int s = 0; s < 2; s++) {
+        double extremeVel = s == 0 ? 1.0e9 : -1.0e9;
+        int32_t expectedVel = s == 0 ? INT32_MAX : INT32_MIN;
+        CGEventRef ev = CGEventCreate(NULL);
+        assert(ev != NULL);
+        CGEventSetIntegerValueField(ev, kCGSEventTypeField, kCGSEventDockControl);
+        ISSDockSwipeParams extremeParams = {
+            .phase = kCGSGesturePhaseEnded,
+            .motion = kCGGestureMotionHorizontal,
+            .progress = s == 0 ? 0.000016 : -0.000016,
+            .pos_x = 0.1,
+            .pos_y = 0.0,
+            .vel_x = extremeVel,
+            .vel_y = 0.0,
+            .swipe_mask = 0,
+            .timestamp = mach_absolute_time(),
+        };
+        CGEventRef aug = iss_augment_dock_swipe_event_with_params(ev, &extremeParams);
+        CFRelease(ev);
+        assert(aug != NULL);
+        CFDataRef encoded = CGEventCreateData(NULL, aug);
+        CFRelease(aug);
+        assert(encoded != NULL);
+        const uint8_t *bytes = CFDataGetBytePtr(encoded);
+        CFIndex len = CFDataGetLength(encoded);
+        // Locate tag 4205 (0x10 0x6D) with payload size 28 + 40 + 28 = 96 (0x00 0x60)
+        bool foundVel = false;
+        for (CFIndex i = 0; i + 4 + 96 <= len; i++) {
+            if (bytes[i] == 0x00 && bytes[i + 1] == 96 && bytes[i + 2] == 0x10 && bytes[i + 3] == 0x6D) {
+                int32_t velX = 0;
+                memcpy(&velX, bytes + i + 4 + 28 + 40 + 16, sizeof(velX));
+                assert(velX == expectedVel);
+                foundVel = true;
+                break;
+            }
+        }
+        assert(foundVel);
+        CFRelease(encoded);
+    }
 
     CFRelease(predictionsDict);
     puts("Switch tests passed");
