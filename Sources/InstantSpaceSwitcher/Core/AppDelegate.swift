@@ -514,6 +514,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
           return
         }
 
+        if app.bundleIdentifier == "com.apple.finder",
+           UserDefaults.standard.object(forKey: "ignoreFinderAppActivation") as? Bool ?? true {
+          return
+        }
+
         self.pendingSwitchGeneration &+= 1
         let lookup = self.pendingSwitchGeneration
         let pid = app.processIdentifier

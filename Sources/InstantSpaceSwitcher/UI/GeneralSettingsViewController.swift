@@ -15,6 +15,8 @@ final class GeneralSettingsViewController: NSViewController {
     checkboxWithTitle: "Override swipe gesture", target: nil, action: nil)
   private let switchOnAppActivationCheckbox = NSButton(
     checkboxWithTitle: "Switch space on Cmd+Tab / app activation", target: nil, action: nil)
+  private let ignoreFinderAppActivationCheckbox = NSButton(
+    checkboxWithTitle: "Don't switch space when activating Finder", target: nil, action: nil)
   private let followMovedWindowCheckbox = NSButton(
     checkboxWithTitle: "Follow window when moving to another space", target: nil, action: nil)
   private let edgeDragSwitchCheckbox = NSButton(
@@ -65,6 +67,8 @@ final class GeneralSettingsViewController: NSViewController {
     swipeOverrideCheckbox.action = #selector(swipeOverrideChanged)
     switchOnAppActivationCheckbox.target = self
     switchOnAppActivationCheckbox.action = #selector(switchOnAppActivationChanged)
+    ignoreFinderAppActivationCheckbox.target = self
+    ignoreFinderAppActivationCheckbox.action = #selector(ignoreFinderAppActivationChanged)
     followMovedWindowCheckbox.target = self
     followMovedWindowCheckbox.action = #selector(followMovedWindowChanged)
     edgeDragSwitchCheckbox.target = self
@@ -100,6 +104,7 @@ final class GeneralSettingsViewController: NSViewController {
     appActivationTitle.append(appActivationSublabel)
     switchOnAppActivationCheckbox.attributedTitle = appActivationTitle
     formView.addRow(label: nil, control: switchOnAppActivationCheckbox)
+    formView.addRow(label: nil, control: ignoreFinderAppActivationCheckbox)
     formView.addRow(label: nil, control: followMovedWindowCheckbox)
     formView.addRow(label: nil, control: edgeDragSwitchCheckbox)
     formView.addRow(label: nil, control: topEdgeMissionControlCheckbox)
@@ -158,7 +163,10 @@ final class GeneralSettingsViewController: NSViewController {
 
     hideMenuBarIconCheckbox.state = defaults.bool(forKey: "hideMenuBarIcon") ? .on : .off
     swipeOverrideCheckbox.state = defaults.bool(forKey: "swipeOverride") ? .on : .off
-    switchOnAppActivationCheckbox.state = (defaults.object(forKey: "switchSpaceOnAppActivation") as? Bool ?? true) ? .on : .off
+    let switchOnAppActivation = defaults.object(forKey: "switchSpaceOnAppActivation") as? Bool ?? true
+    switchOnAppActivationCheckbox.state = switchOnAppActivation ? .on : .off
+    ignoreFinderAppActivationCheckbox.state = (defaults.object(forKey: "ignoreFinderAppActivation") as? Bool ?? true) ? .on : .off
+    ignoreFinderAppActivationCheckbox.isEnabled = switchOnAppActivation
     followMovedWindowCheckbox.state = (defaults.object(forKey: "followMovedWindow") as? Bool ?? true) ? .on : .off
     edgeDragSwitchCheckbox.state = defaults.bool(forKey: "edgeDragSwitch") ? .on : .off
     topEdgeMissionControlCheckbox.state = (defaults.object(forKey: "topEdgeMissionControl") as? Bool ?? true) ? .on : .off
@@ -212,7 +220,13 @@ final class GeneralSettingsViewController: NSViewController {
   }
 
   @objc private func switchOnAppActivationChanged(_ sender: NSButton) {
-    defaults.set(sender.state == .on, forKey: "switchSpaceOnAppActivation")
+    let isEnabled = sender.state == .on
+    defaults.set(isEnabled, forKey: "switchSpaceOnAppActivation")
+    ignoreFinderAppActivationCheckbox.isEnabled = isEnabled
+  }
+
+  @objc private func ignoreFinderAppActivationChanged(_ sender: NSButton) {
+    defaults.set(sender.state == .on, forKey: "ignoreFinderAppActivation")
   }
 
   @objc private func followMovedWindowChanged(_ sender: NSButton) {
