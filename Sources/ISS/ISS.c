@@ -61,6 +61,7 @@ extern CFStringRef CGSCopyActiveMenuBarDisplayIdentifier(CGSConnectionID connect
 extern CGSConnectionID CGSMainConnectionID(void) __attribute__((weak_import));
 extern CGSSpaceID CGSManagedDisplayGetCurrentSpace(CGSConnectionID connection, CFStringRef display) __attribute__((weak_import));
 extern CGSSpaceID CGSGetActiveSpace(CGSConnectionID connection) __attribute__((weak_import));
+extern CFArrayRef CGSCopySpaces(CGSConnectionID connection, int mask) __attribute__((weak_import));
 extern CFArrayRef CGSCopySpacesForWindows(CGSConnectionID connection, int mask, CFArrayRef windowIDs) __attribute__((weak_import));
 
 static CFMachPortRef globalTap = NULL;
@@ -146,7 +147,7 @@ static bool load_space_info_for_display(ISSSpaceInfo *info, bool useCursorDispla
 static bool iss_perform_switch_gesture(ISSDirection direction, double velocity);
 static bool iss_should_block_switch(const ISSSpaceInfo *info, ISSDirection direction);
 static bool move_window_to_space_index(uint32_t windowID, unsigned int targetIndex);
-static void schedule_focus_window(uint32_t windowID, unsigned int targetIndex);
+static void schedule_focus_window(uint32_t windowID, unsigned int targetIndex, CGSSpaceID space);
 static void cancel_pending_focus(void);
 static void handle_edge_drag_switch(uint32_t windowID, ISSDirection direction);
 static void handle_drag_release_focus(uint32_t windowID);
@@ -1163,11 +1164,24 @@ static bool focus_window_by_id(uint32_t windowID) {
     return focused;
 }
 
+// The Dock can show the destination before reporting it as the current
+// Space. The visible set contains Space IDs across all displays.
+static bool read_space_visibility(CGSSpaceID space, bool *shown) {
+    if (&CGSCopySpaces == NULL) return false;
+    const int visibleSpaces = 0x5;
+    CFArrayRef visible = CGSCopySpaces(CGSMainConnectionID(), visibleSpaces);
+    if (!visible) return false;
+    *shown = contains_space(visible, space);
+    CFRelease(visible);
+    return true;
+}
+
 // All switches and focus callbacks run on the main run loop. A newer move
 // replaces the old request so it cannot raise a window on a previous Space.
 static CFRunLoopTimerRef focusTimer;
 static uint32_t focusWindowID;
 static unsigned int focusTarget;
+static CGSSpaceID focusSpace;
 static uint64_t focusStart;
 
 static void cancel_pending_focus(void) {
@@ -1190,11 +1204,16 @@ bool iss_window_focus_pending(void) {
     return true;
 }
 
-void iss_try_pending_focus(void) {
-    if (!iss_window_focus_pending()) return;
+static bool focus_target_visible(void) {
+    // Drag release has only an index. Followed moves have the exact Space ID.
+    bool shown;
+    if (focusSpace && read_space_visibility(focusSpace, &shown)) return shown;
     ISSSpaceInfo info;
-    if (iss_get_space_info(&info) && info.currentIndex == focusTarget &&
-        focus_window_by_id(focusWindowID)) {
+    return iss_get_space_info(&info) && info.currentIndex == focusTarget;
+}
+
+void iss_try_pending_focus(void) {
+    if (iss_window_focus_pending() && focus_target_visible() && focus_window_by_id(focusWindowID)) {
         cancel_pending_focus();
     }
 }
@@ -1204,15 +1223,17 @@ static void focus_window_timer_fired(CFRunLoopTimerRef timer, void *info) {
     if (timer == focusTimer) iss_try_pending_focus();
 }
 
-static void schedule_focus_window(uint32_t windowID, unsigned int targetIndex) {
+static void schedule_focus_window(uint32_t windowID, unsigned int targetIndex, CGSSpaceID space) {
     cancel_pending_focus();
     focusWindowID = windowID;
     focusTarget = targetIndex;
+    focusSpace = space;
     focusStart = now_ns();
-    // Space notifications normally complete the move. Retry only while the
-    // window is still becoming visible or the notification is missing.
-    focusTimer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 0.008,
-                                      0.03, 0, 0, focus_window_timer_fired, NULL);
+    // Give the bridge one turn to attach the window. focus_window_by_id
+    // also checks that the window itself is on screen before raising it.
+    double delay = space ? 0.002 : 0.008;
+    focusTimer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + delay,
+                                      space ? 0.012 : 0.03, 0, 0, focus_window_timer_fired, NULL);
     if (focusTimer) CFRunLoopAddTimer(CFRunLoopGetMain(), focusTimer, kCFRunLoopCommonModes);
 }
 
@@ -1243,15 +1264,18 @@ ISSWindowTransferStatus iss_update_window_transfer(void) {
         return ISSTransferCancelled;
     }
 
-    CGSSpaceID current = CGSManagedDisplayGetCurrentSpace(CGSMainConnectionID(), transfer.display);
-    if (current != transfer.space) return ISSTransferWaiting;
+    bool shown;
+    if (!read_space_visibility(transfer.space, &shown)) {
+        shown = CGSManagedDisplayGetCurrentSpace(CGSMainConnectionID(), transfer.display) == transfer.space;
+    }
+    if (!shown) return ISSTransferWaiting;
 
     const uint32_t window = transfer.windowID;
     const unsigned int index = transfer.index;
     const CGSSpaceID target = transfer.space;
     iss_cancel_window_transfer();
     if (!iss_bridged_move_window(window, target)) return ISSTransferCancelled;
-    schedule_focus_window(window, index);
+    schedule_focus_window(window, index, target);
     return ISSTransferIdle;
 }
 
@@ -1382,7 +1406,7 @@ static bool move_window_to_space_index(uint32_t windowID, unsigned int targetInd
 static void handle_drag_release_focus(uint32_t windowID) {
     ISSSpaceInfo info;
     if (iss_get_space_info(&info)) {
-        schedule_focus_window(windowID, effective_index(&info));
+        schedule_focus_window(windowID, effective_index(&info), 0);
     } else {
         focus_window_by_id(windowID);
     }

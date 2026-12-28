@@ -6,9 +6,10 @@
 #include "bridged_ops.h"
 
 static unsigned int posts, carryChecks, moves;
-static uint64_t activeSpace;
+static uint64_t activeSpace, visibleSpace;
+static unsigned int currentQueries;
 static bool record_move(uint32_t window, uint64_t space) {
-    assert(window == 42 && space == 30 && activeSpace == 30);
+    assert(window == 42 && space == 30 && (visibleSpace ? visibleSpace : activeSpace) == 30);
     moves++;
     return true;
 }
@@ -17,14 +18,30 @@ static uint32_t no_carry(void) { carryChecks++; return 0; }
 
 // Exercise the internal switching logic without posting events or moving windows.
 #define CGEventPost count_post
+#define CGSCopySpaces fake_visible_spaces
 #define CGSManagedDisplayGetCurrentSpace fake_current
 #define iss_bridged_move_window record_move
 #define CGEventSourceSecondsSinceLastEventType(state, event) 10.0
 #define iss_drag_get_carried_window no_carry
 #include "ISS.c"
 
+CFArrayRef fake_visible_spaces(int32_t connection, int mask) {
+    assert(mask == 0x5);
+    if (!visibleSpace) return NULL;
+    uint64_t otherDisplay = 99;
+    CFNumberRef ids[] = {
+        CFNumberCreate(NULL, kCFNumberSInt64Type, &otherDisplay),
+        CFNumberCreate(NULL, kCFNumberSInt64Type, &visibleSpace)
+    };
+    CFArrayRef spaces = CFArrayCreate(NULL, (const void **)ids, 2, &kCFTypeArrayCallBacks);
+    CFRelease(ids[0]);
+    CFRelease(ids[1]);
+    return spaces;
+}
+
 uint64_t fake_current(int32_t connection, CFStringRef display) {
     assert(CFEqual(display, CFSTR("display")));
+    currentQueries++;
     return activeSpace;
 }
 
@@ -81,23 +98,36 @@ int main(void) {
 
     // A prediction and intermediate Space must never detach the window.
     transfer = (WindowTransfer){42, 2, 30, CFRetain(CFSTR("display")), now_ns()};
-    activeSpace = 10;
+    activeSpace = visibleSpace = 10;
     assert(iss_update_window_transfer() == ISSTransferWaiting && moves == 0);
-    activeSpace = 20;
-    assert(iss_update_window_transfer() == ISSTransferWaiting && moves == 0);
+    visibleSpace = 20;
     activeSpace = 30;
+    assert(iss_update_window_transfer() == ISSTransferWaiting && moves == 0);
+    activeSpace = 10;
+    // The destination is already visible while current still reports the source.
+    visibleSpace = 30;
     assert(iss_update_window_transfer() == ISSTransferIdle && moves == 1);
     assert(iss_update_window_transfer() == ISSTransferIdle && moves == 1);
-    assert(focusWindowID == 42 && focusTarget == 2);
+    assert(focusWindowID == 42 && focusTarget == 2 && focus_target_visible());
+    visibleSpace = 20;
+    assert(!focus_target_visible() && currentQueries == 0);
+    cancel_pending_focus();
     transfer = (WindowTransfer){42, 2, 30, CFRetain(CFSTR("display")), now_ns() - 2 * NSEC_PER_SEC};
     assert(iss_update_window_transfer() == ISSTransferCancelled && moves == 1);
     transfer = (WindowTransfer){42, 2, 30, CFRetain(CFSTR("display")), now_ns()};
     iss_cancel_window_transfer();
     assert(iss_update_window_transfer() == ISSTransferIdle && moves == 1);
 
-    schedule_focus_window(1, 2);
-    schedule_focus_window(2, 3);
-    assert(focusWindowID == 2 && focusTarget == 3);
+    // If the visible list is unavailable, wait for the original display's current ID.
+    visibleSpace = 0;
+    transfer = (WindowTransfer){42, 2, 30, CFRetain(CFSTR("display")), now_ns()};
+    assert(iss_update_window_transfer() == ISSTransferWaiting && moves == 1);
+    activeSpace = 30;
+    assert(iss_update_window_transfer() == ISSTransferIdle && moves == 2 && currentQueries == 2);
+
+    schedule_focus_window(1, 2, 30);
+    schedule_focus_window(2, 3, 0);
+    assert(focusWindowID == 2 && focusTarget == 3 && !focusSpace);
     focusStart = now_ns() - NSEC_PER_SEC;
     assert(!iss_window_focus_pending() && !focusTimer);
     CFRelease(predictionsDict);

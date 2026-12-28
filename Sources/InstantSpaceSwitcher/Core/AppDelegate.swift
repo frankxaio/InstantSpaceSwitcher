@@ -290,7 +290,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     guard moveSession != nil else { return }
     moveTask = Task { @MainActor [weak self] in
       while !Task.isCancelled, let self, self.moveSession != nil {
-        // Check the display ID quickly only while a transfer is outstanding.
+        // Check visibility only while a transfer is outstanding.
         // The normal Space notification can also complete it between ticks.
         switch iss_update_window_transfer() {
         case ISSTransferWaiting:
@@ -385,7 +385,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       activationGuardStart = Date()
       guardTransition(for: 0.6)
     }
-    refreshSpaceInfo()
+    // The Space notification will refresh the menu bar. Don't query the
+    // display layout ahead of a move while the Dock is switching Spaces.
+    if moveSession?.follow != true { refreshSpaceInfo() }
   }
 
   private func reinforcePendingAppFocus(_ app: NSRunningApplication, generation: UInt64, delay: TimeInterval) {
@@ -425,13 +427,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if iss_update_window_transfer() == ISSTransferCancelled {
           self.cancelWindowMove()
         }
-        self.refreshSpaceInfo()
-        iss_reset_predictions()
         if iss_window_focus_pending() {
           iss_try_pending_focus()
         } else {
           self.guardTransition(for: 0.35)
         }
+        self.refreshSpaceInfo()
+        iss_reset_predictions()
         if let pendingApp = self.pendingSwitchApp,
            Date() < self.pendingSwitchDeadline,
            let targetIndex = self.pendingSwitchTargetIndex,
