@@ -8,6 +8,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
   private var rightMenuItem: NSMenuItem?
   private var spacesMenuItem: NSMenuItem?
   private var cachedSpaceInfo: ISSSpaceInfo?
+  private var icons: [UInt32: NSImage] = [:]
   private var refreshWorkItem: DispatchWorkItem?
 
   private lazy var baseStatusImage: NSImage? = {
@@ -112,8 +113,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
   }
 
   func updateWithSpaceInfo(_ info: ISSSpaceInfo?) {
+    let previous = cachedSpaceInfo
+    let rebuild = previous?.spaceCount != info?.spaceCount || spacesMenuItem?.submenu?.numberOfItems == 0
+    guard rebuild || previous?.currentIndex != info?.currentIndex else { return }
     cachedSpaceInfo = info
-    updateMenuState()
+    updateMenuState(rebuild: rebuild, previousIndex: previous?.currentIndex)
   }
 
   func scheduleRefresh(after delay: TimeInterval) {
@@ -126,7 +130,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
   }
 
-  private func updateMenuState() {
+  private func updateMenuState(rebuild: Bool, previousIndex: UInt32?) {
     if let info = cachedSpaceInfo {
       leftMenuItem?.isEnabled = info.currentIndex > 0
       rightMenuItem?.isEnabled = info.currentIndex + 1 < info.spaceCount
@@ -135,7 +139,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
       rightMenuItem?.isEnabled = true
     }
 
-    updateSpacesMenuItems()
+    if rebuild {
+      updateSpacesMenuItems()
+    } else if let menu = spacesMenuItem?.submenu, let old = previousIndex, let info = cachedSpaceInfo {
+      menu.item(at: Int(old))?.state = .off
+      menu.item(at: Int(info.currentIndex))?.state = .on
+    }
     updateStatusItemAppearance()
   }
 
@@ -151,44 +160,31 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     let count = Int(info.spaceCount)
-    let store = HotkeyStore.shared
     for index in 0..<count {
       let title = "Space \(index + 1)"
       let item = NSMenuItem(title: title, action: #selector(switchToSpace(_:)), keyEquivalent: "")
       
-      // Sync customized shortcuts
-      if let identifier = identifierForSpace(index + 1) {
-        let comb = store.combination(for: identifier)
-        item.keyEquivalent = comb.keyEquivalent
-        item.keyEquivalentModifierMask = comb.cocoaModifierFlags
-      }
-
       item.tag = index
       item.target = self
       item.state = index == Int(info.currentIndex) ? .on : .off
       submenu.addItem(item)
     }
+    updateShortcuts()
   }
 
-  private func identifierForSpace(_ number: Int) -> HotkeyIdentifier? {
-    switch number {
-    case 1: return .space1
-    case 2: return .space2
-    case 3: return .space3
-    case 4: return .space4
-    case 5: return .space5
-    case 6: return .space6
-    case 7: return .space7
-    case 8: return .space8
-    case 9: return .space9
-    case 10: return .space10
-    case 11: return .space11
-    case 12: return .space12
-    case 13: return .space13
-    case 14: return .space14
-    case 15: return .space15
-    case 16: return .space16
-    default: return nil
+  func updateShortcuts() {
+    let store = HotkeyStore.shared
+    func apply(_ id: HotkeyIdentifier, to item: NSMenuItem?) {
+      guard let item else { return }
+      let combination = store.combination(for: id)
+      item.keyEquivalent = store.isEnabled(id) ? combination.keyEquivalent : ""
+      item.keyEquivalentModifierMask = combination.cocoaModifierFlags
+    }
+    apply(.left, to: leftMenuItem)
+    apply(.right, to: rightMenuItem)
+    guard let menu = spacesMenuItem?.submenu, let info = cachedSpaceInfo else { return }
+    for (index, id) in HotkeyIdentifier.spaceIdentifiers.prefix(Int(info.spaceCount)).enumerated() {
+      apply(id, to: menu.item(at: index))
     }
   }
 
@@ -213,7 +209,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     let icon: NSImage?
     if let info = cachedSpaceInfo {
-      icon = MenuBarIconRenderer.renderIcon(for: info)
+      if let cached = icons[info.currentIndex] {
+        icon = cached
+      } else {
+        icon = MenuBarIconRenderer.renderIcon(for: info)
+        icons[info.currentIndex] = icon
+      }
     } else {
       icon = nil
     }
@@ -225,18 +226,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
   func setIconVisible(_ visible: Bool) {
     statusItem.isVisible = visible
-  }
-
-  func applyHotkey(_ combination: HotkeyCombination, to identifier: HotkeyIdentifier) {
-    let menuItem: NSMenuItem?
-    switch identifier {
-    case .left: menuItem = leftMenuItem
-    case .right: menuItem = rightMenuItem
-    default: return
-    }
-    guard let menuItem else { return }
-    menuItem.keyEquivalent = combination.keyEquivalent
-    menuItem.keyEquivalentModifierMask = combination.cocoaModifierFlags
   }
 }
 

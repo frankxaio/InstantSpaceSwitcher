@@ -2,6 +2,7 @@
 #define _ISS_H
 
 #include <stdbool.h>
+#include <sys/types.h>
 #include <CoreFoundation/CoreFoundation.h>
 
 /** @brief Initialize resources
@@ -117,5 +118,62 @@ void iss_set_overlay_detection_enabled(bool enabled);
  * @param speed The velocity value for the gesture
  */
 void iss_set_gesture_speed(double speed);
+
+/**
+ * @brief Finds the zero-based space index on the active display containing a
+ *        window belonging to the given PID.
+ * @param pid The process ID of the activated application.
+ * @param outIndex Output pointer receiving the zero-based space index.
+ * @return true if the app has a window on a different space on the current
+ *         display and outIndex was populated; false if the app already has a
+ *         window on the current space or no window was found.
+ */
+bool iss_find_space_index_for_pid(pid_t pid, unsigned int *outIndex);
+
+/**
+ * @brief Moves the currently focused window to the specified zero-based space index.
+ * @param targetIndex Zero-based index of the destination space.
+ * @param followWindow If true, also switch to the destination space and focus the window.
+ * @return true if the window was moved (or was already on the target space).
+ */
+bool iss_move_focused_window_to_index(unsigned int targetIndex, bool followWindow);
+
+/** Pending focus expires on new input or timeout. Call on the main run loop. */
+bool iss_window_focus_pending(void);
+/** Try to focus the moved window after a Space change. */
+void iss_try_pending_focus(void);
+
+typedef bool (*ISSPidCheckCallback)(pid_t pid);
+typedef void (*ISSHideAppCallback)(pid_t pid);
+
+/**
+ * @brief Hides other regular apps whose windows are only on the current space,
+ *        and minimizes only the current-space windows of other regular apps
+ *        that also have windows on other spaces.
+ * @param frontmostPid The PID of the frontmost app to keep visible.
+ * @param isRegularApp Predicate returning true if a PID is a regular GUI app.
+ * @param hideApp Callback invoked to hide a single-space app.
+ * @return true if the operation ran cleanly.
+ */
+bool iss_hide_others_in_current_space(pid_t frontmostPid,
+                                      ISSPidCheckCallback isRegularApp,
+                                      ISSHideAppCallback hideApp);
+
+/**
+ * @brief Enables or disables moving a dragged window to the next/previous space
+ *        when held at the left or right screen edge.
+ */
+void iss_set_edge_drag_enabled(bool enabled);
+
+/**
+ * @brief Enables or disables opening Mission Control when dragging a window
+ *        to the top edge of the screen.
+ */
+void iss_set_top_edge_mission_control_enabled(bool enabled);
+
+/**
+ * @brief Enables or disables carrying a held/dragged window across space switches.
+ */
+void iss_set_carry_held_window_enabled(bool enabled);
 
 #endif /* _ISS_H */

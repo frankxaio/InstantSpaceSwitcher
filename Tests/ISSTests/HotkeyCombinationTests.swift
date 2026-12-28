@@ -163,3 +163,31 @@ final class HotkeyCombinationTests: XCTestCase {
         defaults.removePersistentDomain(forName: suiteName)
     }
 }
+
+extension HotkeyCombinationTests {
+    func testIndexedShortcutPreservesModifierSemantics() {
+        for id in HotkeyIdentifier.allCases {
+            let combination = id.defaultCombination
+            let flags = UInt64(combination.cocoaModifierFlags.rawValue)
+            for raw in [flags, flags | rightOptionDeviceFlag | optionFlags,
+                        flags ^ UInt64(NSEvent.ModifierFlags.command.rawValue)] {
+                let key = HotKeyManager.Shortcut(keyCode: combination.keyCode, flags: raw)
+                XCTAssertEqual(key == HotKeyManager.Shortcut(combination),
+                               combination.matches(eventModifierFlags: raw))
+            }
+        }
+    }
+
+    func testOnlyAdjacentNumberedSwitchesCoalesce() {
+        var queue = HotKeyManager.PendingActions()
+        let inputs: [HotkeyIdentifier] = [
+            .space1, .space9, .space4, .left, .left, .space12, .moveToSpace4,
+            .space3, .lastSpace, .hideOthersInCurrentSpace, .space2, .space16
+        ]
+        for action in inputs { queue.append(action) }
+        XCTAssertEqual(queue.actions, [
+            .space4, .left, .left, .space12, .moveToSpace4, .space3, .lastSpace,
+            .hideOthersInCurrentSpace, .space16
+        ])
+    }
+}

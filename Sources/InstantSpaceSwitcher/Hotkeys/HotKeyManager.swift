@@ -4,36 +4,61 @@ import Carbon
 class HotKeyManager {
   static let shared = HotKeyManager()
 
-  private struct Entry {
-    let identifier: HotkeyIdentifier
-    let combination: HotkeyCombination
-    let handler: () -> Void
+  struct Shortcut: Hashable {
+    let keyCode: UInt32
+    let modifiers: UInt32
+    let rightOption: Bool
+
+    init(_ combination: HotkeyCombination) {
+      keyCode = combination.keyCode
+      modifiers = combination.modifiers
+      rightOption = combination.optionKeyKind == .right
+    }
+
+    init(keyCode: UInt32, flags: UInt64) {
+      self.keyCode = keyCode
+      modifiers = HotkeyModifierState.carbonMask(fromRawFlags: flags)
+      rightOption = HotkeyModifierState.isRightOptionPressed(rawFlags: flags)
+    }
   }
 
-  private var entries: [HotkeyIdentifier: Entry] = [:]
+  // Only consecutive, unhandled absolute destinations supersede each other.
+  // Relative switches and actions on a window must keep their original order.
+  struct PendingActions {
+    private(set) var actions: [HotkeyIdentifier] = []
+
+    mutating func append(_ action: HotkeyIdentifier) {
+      if action.spaceIndex != nil, actions.last?.spaceIndex != nil {
+        actions.removeLast()
+      }
+      actions.append(action)
+    }
+  }
+
+  private var shortcuts: [Shortcut: HotkeyIdentifier] = [:]
+  private var handle: ((HotkeyIdentifier) -> Void)?
+  private var pending = PendingActions()
   private var eventTap: CFMachPort?
   private var runLoopSource: CFRunLoopSource?
   private var retryScheduled = false
 
-  private init() {
+  private init() {}
+
+  func registerAll(from store: HotkeyStore, handler: @escaping (HotkeyIdentifier) -> Void) {
+    unregisterAll()
+    handle = handler
+    for id in HotkeyIdentifier.allCases where store.isEnabled(id) {
+      let shortcut = Shortcut(store.combination(for: id))
+      // Resolve duplicate bindings in declaration order.
+      if shortcuts[shortcut] == nil { shortcuts[shortcut] = id }
+    }
     installEventTap()
-  }
-
-  func register(
-    identifier: HotkeyIdentifier, combination: HotkeyCombination, handler: @escaping () -> Void
-  ) {
-    unregister(identifier: identifier)
-
-    entries[identifier] = Entry(identifier: identifier, combination: combination, handler: handler)
-    installEventTap()
-  }
-
-  func unregister(identifier: HotkeyIdentifier) {
-    entries.removeValue(forKey: identifier)
   }
 
   func unregisterAll() {
-    entries.removeAll()
+    shortcuts.removeAll(keepingCapacity: true)
+    pending = PendingActions()
+    handle = nil
   }
 
   private func installEventTap() {
@@ -102,40 +127,29 @@ class HotKeyManager {
 
   private func dispatch(event: CGEvent) -> Bool {
     let keyCode = UInt32(event.getIntegerValueField(.keyboardEventKeycode))
-    let rawFlags = event.flags.rawValue
-    let selectedEntry = Self.preferredEntry(from: Array(entries.values), keyCode: keyCode, flags: rawFlags)
-
-    if let selectedEntry {
-      DispatchQueue.main.async {
-        selectedEntry.handler()
-      }
+    let shortcut = Shortcut(keyCode: keyCode, flags: event.flags.rawValue)
+    guard let action = shortcuts[shortcut] else { return false }
+    if action.spaceIndex != nil && event.getIntegerValueField(.keyboardEventAutorepeat) != 0 {
       return true
     }
 
-    return false
+    let needsDispatch = pending.actions.isEmpty
+    pending.append(action)
+    if needsDispatch {
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        let actions = self.pending.actions
+        self.pending = PendingActions()
+        for action in actions { self.handle?(action) }
+      }
+    }
+    return true
   }
 
   static func preferredCombination(
     from combinations: [HotkeyCombination], keyCode: UInt32, eventModifierFlags flags: UInt64
   ) -> HotkeyCombination? {
-    combinations.filter {
-      $0.keyCode == keyCode && $0.matches(eventModifierFlags: flags)
-    }.max {
-      priority(for: $0) < priority(for: $1)
-    }
-  }
-
-  private static func preferredEntry(
-    from entries: [Entry], keyCode: UInt32, flags: UInt64
-  ) -> Entry? {
-    entries.filter {
-      $0.combination.keyCode == keyCode && $0.combination.matches(eventModifierFlags: flags)
-    }.max {
-      priority(for: $0.combination) < priority(for: $1.combination)
-    }
-  }
-
-  private static func priority(for combination: HotkeyCombination) -> Int {
-    combination.optionKeyKind == .right ? 1 : 0
+    let shortcut = Shortcut(keyCode: keyCode, flags: flags)
+    return combinations.first { Shortcut($0) == shortcut }
   }
 }

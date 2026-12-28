@@ -1,10 +1,12 @@
 #include "include/ISS.h"
+#include "bridged_ops.h"
 #include "event_serialize.h"
+#include "window_drag.h"
 
 #include <ApplicationServices/ApplicationServices.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CGEventTypes.h>
-#include <assert.h>
+#include <time.h>
 #include <dlfcn.h>
 #include <float.h>
 #include <mach/mach_time.h>
@@ -58,6 +60,7 @@ extern CFArrayRef CGSCopyManagedDisplaySpaces(CGSConnectionID connection, CFStri
 extern CFStringRef CGSCopyActiveMenuBarDisplayIdentifier(CGSConnectionID connection) __attribute__((weak_import));
 extern CGSConnectionID CGSMainConnectionID(void) __attribute__((weak_import));
 extern CGSSpaceID CGSGetActiveSpace(CGSConnectionID connection) __attribute__((weak_import));
+extern CFArrayRef CGSCopySpacesForWindows(CGSConnectionID connection, int mask, CFArrayRef windowIDs) __attribute__((weak_import));
 
 static CFMachPortRef globalTap = NULL;
 static CFRunLoopSourceRef globalSource = NULL;
@@ -78,7 +81,12 @@ static double gestureSpeed = 2000.0;
 
 static ISSSwitchCallback switchCallback = NULL;
 
-// Predictions dictionary: DisplayID (CFStringRef) -> Index (CFNumberRef)
+// Each display expires independently, even while another display is switching.
+typedef struct {
+    uint64_t timestamp;
+    unsigned int index;
+} SpacePrediction;
+
 static CFMutableDictionaryRef predictionsDict = NULL;
 
 // While our own gestures are still being animated, CGS reports an
@@ -86,43 +94,47 @@ static CFMutableDictionaryRef predictionsDict = NULL;
 // hop. Trusting either during a burst makes us overshoot past the last space,
 // which on macOS 27 wedges the Dock (black screen) until it times out. Keep
 // predictions authoritative until the Dock has been quiet for this long.
-static const CFTimeInterval kPredictionTTL = 1.0;
-static CFAbsoluteTime lastGestureTime = 0;
+static const uint64_t kPredictionTTL = NSEC_PER_SEC;
+static uint64_t lastGestureTime = 0;
+
+static uint64_t now_ns(void) {
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+}
 
 static bool gestures_in_flight(void) {
-    return CFAbsoluteTimeGetCurrent() - lastGestureTime < kPredictionTTL;
+    return lastGestureTime && now_ns() - lastGestureTime < kPredictionTTL;
 }
 
 static bool get_prediction(const char *displayID, unsigned int *outIndex) {
-    if (!displayID || !predictionsDict) {
-        return false;
-    }
-    if (!gestures_in_flight()) {
-        CFDictionaryRemoveAllValues(predictionsDict);
-        return false;
-    }
-    
-    CFStringRef key = CFStringCreateWithCString(NULL, displayID, kCFStringEncodingUTF8);
-    const void *value = CFDictionaryGetValue(predictionsDict, key);
-    CFRelease(key);
+    if (!displayID || !*displayID || !predictionsDict || !gestures_in_flight()) return false;
 
-    if (value) {
-        CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, outIndex);
-        return true;
-    }
-    return false;
+    CFStringRef key = CFStringCreateWithCString(NULL, displayID, kCFStringEncodingUTF8);
+    CFDataRef data = CFDictionaryGetValue(predictionsDict, key);
+    CFRelease(key);
+    if (!data) return false;
+
+    SpacePrediction prediction;
+    memcpy(&prediction, CFDataGetBytePtr(data), sizeof(prediction));
+    if (now_ns() - prediction.timestamp >= kPredictionTTL) return false;
+    *outIndex = prediction.index;
+    return true;
+}
+
+static unsigned int effective_index(const ISSSpaceInfo *info) {
+    unsigned int index;
+    return get_prediction(info->displayID, &index) && index < info->spaceCount
+        ? index : info->currentIndex;
 }
 
 static void set_prediction(const char *displayID, unsigned int index) {
-    if (!displayID || !predictionsDict) {
-        return;
-    }
-    
+    if (!displayID || !*displayID || !predictionsDict) return;
+
+    SpacePrediction prediction = {now_ns(), index};
     CFStringRef key = CFStringCreateWithCString(NULL, displayID, kCFStringEncodingUTF8);
-    CFNumberRef val = CFNumberCreate(NULL, kCFNumberIntType, &index);
-    CFDictionarySetValue(predictionsDict, key, val);
+    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)&prediction, sizeof(prediction));
+    CFDictionarySetValue(predictionsDict, key, data);
     CFRelease(key);
-    CFRelease(val);
+    CFRelease(data);
 }
 
 static bool extract_space_info_from_display(CFDictionaryRef displayDict,
@@ -131,31 +143,17 @@ static bool extract_space_info_from_display(CFDictionaryRef displayDict,
                                             ISSSpaceInfo *outInfo);
 static bool load_space_info_for_display(ISSSpaceInfo *info, bool useCursorDisplay);
 static bool iss_perform_switch_gesture(ISSDirection direction, double velocity);
-static bool iss_switch_with_info(const ISSSpaceInfo *info, ISSDirection direction);
 static bool iss_should_block_switch(const ISSSpaceInfo *info, ISSDirection direction);
+static bool move_window_to_space_index(uint32_t windowID, unsigned int targetIndex);
+static void schedule_focus_window(uint32_t windowID, unsigned int targetIndex);
+static void cancel_pending_focus(void);
+static bool iss_switch_to_index_internal(unsigned int targetIndex, bool allowCarry);
+static void handle_edge_drag_switch(uint32_t windowID, ISSDirection direction);
+static void handle_drag_release_focus(uint32_t windowID);
 
 static ISSDirection iss_direction_from_gesture_value(double value) {
     // Map the intercepted gesture value to the app's logical direction.
     return value > 0.0 ? ISSDirectionRight : ISSDirectionLeft;
-}
-
-// Perform a swipe-override switch: get space info, compute target, switch,
-// and notify the handler with the target index.
-static void swipe_override_switch(ISSDirection dir) {
-    ISSSpaceInfo info;
-    if (!iss_get_space_info(&info)) {
-        iss_perform_switch_gesture(dir, gestureSpeed);
-        return;
-    }
-
-    unsigned int predicted;
-    unsigned int current = get_prediction(info.displayID, &predicted) ? predicted : info.currentIndex;
-    unsigned int target = dir == ISSDirectionLeft ? current - 1 : current + 1;
-
-    if (iss_switch_with_info(&info, dir)) {
-        set_prediction(info.displayID, target);
-        if (switchCallback) { switchCallback(target); }
-    }
 }
 
 static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
@@ -222,7 +220,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
                 if (progress != 0.0) {
                     ISSDirection dir = iss_direction_from_gesture_value(progress);
                     swipeFired = true;
-                    swipe_override_switch(dir);
+                    iss_switch(dir);
                 }
             }
             return NULL;
@@ -236,7 +234,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
                 if (velocity != 0.0) {
                     ISSDirection dir = iss_direction_from_gesture_value(velocity);
                     swipeFired = true;
-                    swipe_override_switch(dir);
+                    iss_switch(dir);
                 }
             }
             swipeTracking = false;
@@ -462,8 +460,7 @@ static bool iss_should_block_switch(const ISSSpaceInfo *info, ISSDirection direc
         return true;
     }
 
-    unsigned int predicted;
-    unsigned int current = get_prediction(info->displayID, &predicted) ? predicted : info->currentIndex;
+    unsigned int current = effective_index(info);
 
     if (direction == ISSDirectionLeft) {
         return current == 0;
@@ -489,8 +486,15 @@ double iss_swipe_progress_for_phase(CGSGesturePhase phase, ISSDirection directio
 }
 
 // The fling on the ended phase is what commits the switch on macOS 27. The payload
-// field is 16.16 fixed point (max ~32767), so the speed setting isn't reused here.
+// field is 16.16 fixed point (max ~32767). The "Instant" setting (>= 2000) keeps the
+// original 9999 fling; slower settings pass their velocity through so the Dock
+// animates the slide at that speed.
 static const double kModernFlingVelocity = 9999.0;
+static const double kInstantSpeedThreshold = 2000.0;
+
+static double iss_modern_fling_velocity(double velocity) {
+    return velocity >= kInstantSpeedThreshold ? kModernFlingVelocity : velocity;
+}
 
 // Cached natural scrolling preference; -1 means re-read it
 static int naturalScrolling = -1;
@@ -521,7 +525,7 @@ static double iss_modern_swipe_sign(ISSDirection direction) {
     return naturalScrolling ? sign : -sign;
 }
 
-static bool iss_post_modern_dock_swipe(CGSGesturePhase phase, ISSDirection direction) {
+static bool iss_post_modern_dock_swipe(CGSGesturePhase phase, ISSDirection direction, double velocity) {
     const double sign = iss_modern_swipe_sign(direction);
 
     CGEventRef ev = CGEventCreate(NULL);
@@ -542,7 +546,7 @@ static bool iss_post_modern_dock_swipe(CGSGesturePhase phase, ISSDirection direc
     CGEventSetDoubleValueField(ev, kCGEventGestureSwipePositionX, 0.1);
     // Match FasterSwiper: only the Ended event carries velocity.
     if (phase == kCGSGesturePhaseEnded) {
-        CGEventSetDoubleValueField(ev, kCGEventGestureSwipeVelocityX, sign * kModernFlingVelocity);
+        CGEventSetDoubleValueField(ev, kCGEventGestureSwipeVelocityX, sign * iss_modern_fling_velocity(velocity));
     }
 
     CGEventRef augmented = iss_augment_dock_swipe_event(ev);
@@ -571,7 +575,7 @@ static bool iss_post_modern_dock_swipe(CGSGesturePhase phase, ISSDirection direc
 
 static bool iss_post_dock_swipe(CGSGesturePhase phase, ISSDirection direction, double velocity) {
     if (iss_requires_event_augmentation()) {
-        return iss_post_modern_dock_swipe(phase, direction);
+        return iss_post_modern_dock_swipe(phase, direction, velocity);
     }
 
     const bool isRight = (direction == ISSDirectionRight);
@@ -599,7 +603,7 @@ static bool iss_post_dock_swipe(CGSGesturePhase phase, ISSDirection direction, d
 static bool iss_perform_switch_gesture(ISSDirection direction, double velocity) {
     // Send three gesture events--began, changed, and ended
     // If we only send two then mission control doesn't work.
-    lastGestureTime = CFAbsoluteTimeGetCurrent();
+    lastGestureTime = now_ns();
     return iss_post_dock_swipe(kCGSGesturePhaseBegan,   direction, velocity)
         && iss_post_dock_swipe(kCGSGesturePhaseChanged, direction, velocity)
         && iss_post_dock_swipe(kCGSGesturePhaseEnded,   direction, velocity);
@@ -692,8 +696,7 @@ bool iss_init(void) {
         predictionsDict = CFDictionaryCreateMutable(NULL, 0, &kCFCopyStringDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     }
 
-    CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp)
-        | (1ULL << kCGSEventGesture) | (1ULL << kCGSEventDockControl);
+    CGEventMask mask = (1ULL << kCGSEventGesture) | (1ULL << kCGSEventDockControl);
     globalTap = CGEventTapCreate(
         kCGSessionEventTap,
         kCGHeadInsertEventTap,
@@ -716,6 +719,10 @@ bool iss_init(void) {
     CFRunLoopAddSource(CFRunLoopGetMain(), globalSource, kCFRunLoopCommonModes);
     CGEventTapEnable(globalTap, true);
 
+    if (iss_bridged_available()) {
+        iss_drag_tracker_start(handle_edge_drag_switch, handle_drag_release_focus);
+    }
+
     naturalScrolling = -1;
     CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(),
                                     &naturalScrolling, natural_scrolling_changed,
@@ -726,6 +733,8 @@ bool iss_init(void) {
 }
 
 void iss_destroy(void) {
+    cancel_pending_focus();
+    iss_drag_tracker_stop();
     syntheticEventsToPassThrough = 0;
     if (predictionsDict) {
         CFRelease(predictionsDict);
@@ -765,53 +774,16 @@ bool iss_get_menubar_space_info(ISSSpaceInfo *info) {
     return load_space_info_for_display(info, false);
 }
 
-static bool iss_switch_with_info(const ISSSpaceInfo *info, ISSDirection direction) {
-    if (iss_should_block_switch(info, direction)) {
-        return false;
-    }
-    if (!iss_perform_switch_gesture(direction, gestureSpeed)) {
-        return false;
-    }
+static bool switch_to_target(const ISSSpaceInfo *info, unsigned int currentIndex,
+                             unsigned int targetIndex, bool allowCarry) {
+    if (targetIndex >= info->spaceCount) return false;
+    if (currentIndex == targetIndex) return true;
+    cancel_pending_focus();
 
-    return true;
-}
-
-bool iss_switch(ISSDirection direction) {
-    ISSSpaceInfo info;
-    if (iss_get_space_info(&info)) {
-        unsigned int predicted;
-        unsigned int current = get_prediction(info.displayID, &predicted) ? predicted : info.currentIndex;
-        unsigned int target = direction == ISSDirectionLeft ? current - 1 : current + 1;
-
-        if (!iss_switch_with_info(&info, direction)) {
-            return false;
-        }
-        set_prediction(info.displayID, target);
-        if (switchCallback) { switchCallback(target); }
-        return true;
-    }
-
-    return iss_perform_switch_gesture(direction, gestureSpeed);
-}
-
-bool iss_switch_to_index(unsigned int targetIndex) {
-    ISSSpaceInfo info;
-    if (!iss_get_space_info(&info)) {
-        return false;
-    }
-
-    assert(info.spaceCount > 0);
-
-    bool outOfBounds = targetIndex >= info.spaceCount;
-    if (outOfBounds) {
-        targetIndex = info.spaceCount - 1;
-    }
-
-    unsigned int predicted;
-    unsigned int currentIndex = get_prediction(info.displayID, &predicted) ? predicted : info.currentIndex;
-
-    if (currentIndex == targetIndex) {
-        return !outOfBounds;
+    uint32_t carriedWindow = allowCarry ? iss_drag_get_carried_window() : 0;
+    bool didMoveCarried = false;
+    if (carriedWindow != 0) {
+        didMoveCarried = move_window_to_space_index(carriedWindow, targetIndex);
     }
 
     ISSDirection direction = currentIndex < targetIndex ? ISSDirectionRight : ISSDirectionLeft;
@@ -822,13 +794,40 @@ bool iss_switch_to_index(unsigned int targetIndex) {
 
     for (unsigned int i = 0; i < steps; i++) {
         if (!iss_perform_switch_gesture(direction, velocity)) {
+            if (i > 0) {
+                set_prediction(info->displayID, direction == ISSDirectionRight ? currentIndex + i : currentIndex - i);
+            }
             return false;
         }
     }
 
-    set_prediction(info.displayID, targetIndex);
+    set_prediction(info->displayID, targetIndex);
+    if (didMoveCarried) {
+        iss_drag_mark_window_moved(carriedWindow);
+    }
     if (switchCallback) { switchCallback(targetIndex); }
-    return !outOfBounds;
+    return true;
+}
+
+bool iss_switch(ISSDirection direction) {
+    ISSSpaceInfo info;
+    if (!iss_get_space_info(&info)) {
+        return iss_perform_switch_gesture(direction, gestureSpeed);
+    }
+    unsigned int current = effective_index(&info);
+    if (direction == ISSDirectionLeft && current == 0) return false;
+    unsigned int target = direction == ISSDirectionLeft ? current - 1 : current + 1;
+    return switch_to_target(&info, current, target, true);
+}
+
+static bool iss_switch_to_index_internal(unsigned int targetIndex, bool allowCarry) {
+    ISSSpaceInfo info;
+    if (!iss_get_space_info(&info)) return false;
+    return switch_to_target(&info, effective_index(&info), targetIndex, allowCarry);
+}
+
+bool iss_switch_to_index(unsigned int targetIndex) {
+    return iss_switch_to_index_internal(targetIndex, true);
 }
 
 void iss_set_swipe_override(bool enabled) {
@@ -854,4 +853,781 @@ void iss_reset_predictions(void) {
 
 void iss_set_switch_callback(ISSSwitchCallback callback) {
     switchCallback = callback;
+}
+
+static CFArrayRef copy_app_spaces(CGSConnectionID connection, pid_t pid, CGWindowListOption scope) {
+    CFArrayRef windowList = CGWindowListCopyWindowInfo(
+        scope | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (!windowList) {
+        return NULL;
+    }
+
+    CFMutableArrayRef windowIDs = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    CFIndex winCount = CFArrayGetCount(windowList);
+    for (CFIndex i = 0; i < winCount; i++) {
+        CFDictionaryRef winDict = (CFDictionaryRef)CFArrayGetValueAtIndex(windowList, i);
+        if (!winDict || CFGetTypeID(winDict) != CFDictionaryGetTypeID()) continue;
+
+        CFNumberRef ownerPidNum = (CFNumberRef)CFDictionaryGetValue(winDict, kCGWindowOwnerPID);
+        int ownerPid = 0;
+        if (!ownerPidNum || !CFNumberGetValue(ownerPidNum, kCFNumberIntType, &ownerPid) || ownerPid != (int)pid) {
+            continue;
+        }
+
+        CFNumberRef layerNum = (CFNumberRef)CFDictionaryGetValue(winDict, kCGWindowLayer);
+        int layer = -1;
+        if (!layerNum || !CFNumberGetValue(layerNum, kCFNumberIntType, &layer) || layer != 0) {
+            continue;
+        }
+
+        CFNumberRef alphaNum = (CFNumberRef)CFDictionaryGetValue(winDict, kCGWindowAlpha);
+        if (alphaNum && CFGetTypeID(alphaNum) == CFNumberGetTypeID()) {
+            double alpha = 1.0;
+            if (CFNumberGetValue(alphaNum, kCFNumberDoubleType, &alpha) && alpha <= 0.0) {
+                continue;
+            }
+        }
+
+        CFDictionaryRef boundsDict = (CFDictionaryRef)CFDictionaryGetValue(winDict, kCGWindowBounds);
+        if (boundsDict && CFGetTypeID(boundsDict) == CFDictionaryGetTypeID()) {
+            CGRect bounds = CGRectZero;
+            if (CGRectMakeWithDictionaryRepresentation(boundsDict, &bounds)) {
+                if (bounds.size.width < 10.0 || bounds.size.height < 10.0) {
+                    continue;
+                }
+            }
+        }
+
+        CFNumberRef winNum = (CFNumberRef)CFDictionaryGetValue(winDict, kCGWindowNumber);
+        if (winNum && CFGetTypeID(winNum) == CFNumberGetTypeID()) {
+            CFArrayAppendValue(windowIDs, winNum);
+        }
+    }
+    CFRelease(windowList);
+
+    if (CFArrayGetCount(windowIDs) == 0) {
+        CFRelease(windowIDs);
+        return NULL;
+    }
+
+    // 0x7 = all spaces (current + other user + fullscreen)
+    CFArrayRef winSpaces = CGSCopySpacesForWindows(connection, 0x7, windowIDs);
+    CFRelease(windowIDs);
+    return winSpaces;
+}
+
+static bool contains_space(CFArrayRef spaces, CGSSpaceID spaceID) {
+    if (!spaces || !spaceID) return false;
+    for (CFIndex i = 0; i < CFArrayGetCount(spaces); i++) {
+        CFNumberRef number = CFArrayGetValueAtIndex(spaces, i);
+        CGSSpaceID candidate;
+        if (CFGetTypeID(number) == CFNumberGetTypeID() &&
+            CFNumberGetValue(number, kCFNumberSInt64Type, &candidate) && candidate == spaceID) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool iss_find_space_index_for_pid(pid_t pid, unsigned int *outIndex) {
+    if (!outIndex || pid <= 0 || !cgs_symbols_available() || &CGSCopySpacesForWindows == NULL) {
+        return false;
+    }
+    CGSConnectionID connection = CGSMainConnectionID();
+    if (!connection) return false;
+
+    // Resolve the display where the cursor currently is (matching iss_switch_to_index)
+    CFStringRef activeDisplayIdentifier = NULL;
+    CGEventRef tempEvent = CGEventCreate(NULL);
+    if (tempEvent) {
+        CGPoint cursorLocation = CGEventGetLocation(tempEvent);
+        CFRelease(tempEvent);
+
+        CGDirectDisplayID cursorDisplay = 0;
+        uint32_t cursorDisplayCount = 0;
+        if (CGGetDisplaysWithPoint(cursorLocation, 1, &cursorDisplay, &cursorDisplayCount) == kCGErrorSuccess && cursorDisplayCount > 0) {
+            CFUUIDRef displayUUID = CGDisplayCreateUUIDFromDisplayID(cursorDisplay);
+            if (displayUUID) {
+                activeDisplayIdentifier = CFUUIDCreateString(NULL, displayUUID);
+                CFRelease(displayUUID);
+            }
+        }
+    }
+
+    CFArrayRef displays = CGSCopyManagedDisplaySpaces(connection, activeDisplayIdentifier);
+    if (!displays && activeDisplayIdentifier) {
+        displays = CGSCopyManagedDisplaySpaces(connection, NULL);
+    }
+    if (!displays) {
+        if (activeDisplayIdentifier) CFRelease(activeDisplayIdentifier);
+        return false;
+    }
+
+    CFDictionaryRef targetDisplay = NULL;
+    CFDictionaryRef fallbackDisplay = NULL;
+    CFIndex displayCount = CFArrayGetCount(displays);
+    for (CFIndex i = 0; i < displayCount; i++) {
+        CFDictionaryRef displayDict = (CFDictionaryRef)CFArrayGetValueAtIndex(displays, i);
+        if (!displayDict || CFGetTypeID(displayDict) != CFDictionaryGetTypeID()) continue;
+        if (!fallbackDisplay) fallbackDisplay = displayDict;
+        if (!activeDisplayIdentifier || targetDisplay) continue;
+        CFStringRef identifier = (CFStringRef)CFDictionaryGetValue(displayDict, CFSTR("Display Identifier"));
+        if (identifier && CFGetTypeID(identifier) == CFStringGetTypeID() && CFEqual(identifier, activeDisplayIdentifier)) {
+            targetDisplay = displayDict;
+        }
+    }
+    if (!targetDisplay) targetDisplay = fallbackDisplay;
+
+    bool foundTarget = false;
+    if (targetDisplay) {
+        CGSSpaceID currentSpaceID = 0;
+        const void *currentSpaceVal = CFDictionaryGetValue(targetDisplay, CFSTR("Current Space"));
+        if (currentSpaceVal && CFGetTypeID(currentSpaceVal) == CFDictionaryGetTypeID()) {
+            CFNumberRef idNum = (CFNumberRef)CFDictionaryGetValue((CFDictionaryRef)currentSpaceVal, CFSTR("id64"));
+            if (idNum && CFGetTypeID(idNum) == CFNumberGetTypeID()) {
+                CFNumberGetValue(idNum, kCFNumberSInt64Type, &currentSpaceID);
+            }
+        }
+        if (currentSpaceID == 0) {
+            currentSpaceID = CGSGetActiveSpace(connection);
+        }
+
+        // If a gesture is currently in flight, trust the predicted space on this display
+        // rather than stale intermediate CGS state.
+        char displayKey[128] = {0};
+        CFStringRef displayIDStr = (CFStringRef)CFDictionaryGetValue(targetDisplay, CFSTR("Display Identifier"));
+        if (displayIDStr && CFGetTypeID(displayIDStr) == CFStringGetTypeID()) {
+            CFStringGetCString(displayIDStr, displayKey, sizeof(displayKey), kCFStringEncodingUTF8);
+        }
+        unsigned int predictedIndex = 0;
+        if (displayKey[0] != '\0' && get_prediction(displayKey, &predictedIndex)) {
+            const void *spacesValPred = CFDictionaryGetValue(targetDisplay, CFSTR("Spaces"));
+            if (spacesValPred && CFGetTypeID(spacesValPred) == CFArrayGetTypeID()) {
+                CFArrayRef predSpaces = (CFArrayRef)spacesValPred;
+                CFIndex predCount = CFArrayGetCount(predSpaces);
+                unsigned int idx = 0;
+                for (CFIndex i = 0; i < predCount; i++) {
+                    CFDictionaryRef spaceDict = (CFDictionaryRef)CFArrayGetValueAtIndex(predSpaces, i);
+                    if (!spaceDict || CFGetTypeID(spaceDict) != CFDictionaryGetTypeID()) continue;
+                    CFNumberRef idNumber = (CFNumberRef)CFDictionaryGetValue(spaceDict, CFSTR("id64"));
+                    CGSSpaceID candidate = 0;
+                    if (idNumber && CFGetTypeID(idNumber) == CFNumberGetTypeID() &&
+                        CFNumberGetValue(idNumber, kCFNumberSInt64Type, &candidate)) {
+                        if (idx == predictedIndex) {
+                            currentSpaceID = candidate;
+                            break;
+                        }
+                        idx++;
+                    }
+                }
+            }
+        }
+
+        // On-screen windows can belong to another display. Only skip the full
+        // scan when we confirm membership on this display's effective Space.
+        CFArrayRef visible = copy_app_spaces(connection, pid, kCGWindowListOptionOnScreenOnly);
+        bool onCurrent = contains_space(visible, currentSpaceID);
+        if (visible) CFRelease(visible);
+
+        CFArrayRef winSpaces = onCurrent ? NULL : copy_app_spaces(connection, pid, kCGWindowListOptionAll);
+        if (winSpaces && !contains_space(winSpaces, currentSpaceID)) {
+            CFIndex winSpaceCount = CFArrayGetCount(winSpaces);
+            const void *spacesVal = CFDictionaryGetValue(targetDisplay, CFSTR("Spaces"));
+            if (spacesVal && CFGetTypeID(spacesVal) == CFArrayGetTypeID()) {
+                CFArrayRef spaces = (CFArrayRef)spacesVal;
+                CFIndex spaceCount = CFArrayGetCount(spaces);
+                // Preserve window-space priority order from CGSCopySpacesForWindows
+                for (CFIndex j = 0; j < winSpaceCount && !foundTarget; j++) {
+                    CFNumberRef spNum = (CFNumberRef)CFArrayGetValueAtIndex(winSpaces, j);
+                    CGSSpaceID wantedID = 0;
+                    if (!spNum || CFGetTypeID(spNum) != CFNumberGetTypeID() ||
+                        !CFNumberGetValue(spNum, kCFNumberSInt64Type, &wantedID)) {
+                        continue;
+                    }
+                    unsigned int idx = 0;
+                    for (CFIndex i = 0; i < spaceCount; i++) {
+                        CFDictionaryRef spaceDict = (CFDictionaryRef)CFArrayGetValueAtIndex(spaces, i);
+                        if (!spaceDict || CFGetTypeID(spaceDict) != CFDictionaryGetTypeID()) continue;
+                        CFNumberRef idNumber = (CFNumberRef)CFDictionaryGetValue(spaceDict, CFSTR("id64"));
+                        if (!idNumber || CFGetTypeID(idNumber) != CFNumberGetTypeID()) continue;
+                        CGSSpaceID candidate = 0;
+                        if (CFNumberGetValue(idNumber, kCFNumberSInt64Type, &candidate)) {
+                            if (candidate == wantedID) {
+                                *outIndex = idx;
+                                foundTarget = true;
+                                break;
+                            }
+                            idx++;
+                        }
+                    }
+                }
+            }
+        }
+        if (winSpaces) CFRelease(winSpaces);
+    }
+
+    if (activeDisplayIdentifier) CFRelease(activeDisplayIdentifier);
+    CFRelease(displays);
+    return foundTarget;
+}
+
+typedef AXError (*AXGetWindowFn)(AXUIElementRef element, uint32_t *outWindowID);
+
+static AXGetWindowFn resolve_ax_get_window(void) {
+    static AXGetWindowFn fn = NULL;
+    static bool resolved = false;
+    if (!resolved) {
+        fn = (AXGetWindowFn)dlsym(RTLD_DEFAULT, "_AXUIElementGetWindow");
+        resolved = true;
+    }
+    return fn;
+}
+
+static uint32_t get_focused_window_id(void) {
+    AXGetWindowFn getWindow = resolve_ax_get_window();
+    uint32_t windowID = 0;
+    pid_t focusedPid = 0;
+
+    AXUIElementRef systemWide = AXUIElementCreateSystemWide();
+    if (systemWide) {
+        AXUIElementSetMessagingTimeout(systemWide, 0.25f);
+        AXUIElementRef focusedApp = NULL;
+        if (AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute,
+                                          (CFTypeRef *)&focusedApp) == kAXErrorSuccess &&
+            focusedApp) {
+            AXUIElementSetMessagingTimeout(focusedApp, 0.25f);
+            AXUIElementGetPid(focusedApp, &focusedPid);
+
+            if (getWindow) {
+                AXUIElementRef focusedWin = NULL;
+                if (AXUIElementCopyAttributeValue(focusedApp, kAXFocusedWindowAttribute,
+                                                  (CFTypeRef *)&focusedWin) != kAXErrorSuccess ||
+                    !focusedWin) {
+                    AXUIElementCopyAttributeValue(focusedApp, kAXMainWindowAttribute,
+                                                  (CFTypeRef *)&focusedWin);
+                }
+                if (focusedWin) {
+                    getWindow(focusedWin, &windowID);
+                    CFRelease(focusedWin);
+                }
+            }
+            CFRelease(focusedApp);
+        }
+        CFRelease(systemWide);
+    }
+
+    if (windowID != 0 || focusedPid <= 0) {
+        return windowID;
+    }
+
+    // Fallback: topmost normal on-screen window owned by the focused app
+    CFArrayRef windowList = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID);
+    if (windowList) {
+        CFIndex count = CFArrayGetCount(windowList);
+        for (CFIndex i = 0; i < count; i++) {
+            CFDictionaryRef winDict = (CFDictionaryRef)CFArrayGetValueAtIndex(windowList, i);
+            if (!winDict || CFGetTypeID(winDict) != CFDictionaryGetTypeID()) continue;
+
+            CFNumberRef ownerPidNum = (CFNumberRef)CFDictionaryGetValue(winDict, kCGWindowOwnerPID);
+            int ownerPid = 0;
+            if (!ownerPidNum || !CFNumberGetValue(ownerPidNum, kCFNumberIntType, &ownerPid) ||
+                ownerPid != (int)focusedPid) {
+                continue;
+            }
+
+            CFNumberRef layerNum = (CFNumberRef)CFDictionaryGetValue(winDict, kCGWindowLayer);
+            int layer = -1;
+            if (!layerNum || !CFNumberGetValue(layerNum, kCFNumberIntType, &layer) || layer != 0) {
+                continue;
+            }
+
+            CFNumberRef winNum = (CFNumberRef)CFDictionaryGetValue(winDict, kCGWindowNumber);
+            if (winNum && CFNumberGetValue(winNum, kCFNumberSInt32Type, &windowID) && windowID != 0) {
+                break;
+            }
+        }
+        CFRelease(windowList);
+    }
+
+    return windowID;
+}
+
+static bool focus_window_by_id(uint32_t windowID) {
+    AXGetWindowFn getWindow = resolve_ax_get_window();
+    if (!getWindow || windowID == 0) {
+        return false;
+    }
+
+    pid_t pid = 0;
+    CFArrayRef info = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, windowID);
+    if (info && CFArrayGetCount(info) > 0) {
+        CFDictionaryRef win = (CFDictionaryRef)CFArrayGetValueAtIndex(info, 0);
+        CFNumberRef owner = (CFNumberRef)CFDictionaryGetValue(win, kCGWindowOwnerPID);
+        if (owner && CFDictionaryGetValue(win, kCGWindowIsOnscreen) == kCFBooleanTrue) {
+            CFNumberGetValue(owner, kCFNumberIntType, &pid);
+        }
+    }
+    if (info) {
+        CFRelease(info);
+    }
+    if (pid <= 0) {
+        return false;
+    }
+
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    if (!app) {
+        return false;
+    }
+    AXUIElementSetMessagingTimeout(app, 0.05f);
+    bool focused = false;
+
+    CFArrayRef windows = NULL;
+    if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, (CFTypeRef *)&windows) == kAXErrorSuccess &&
+        windows && CFGetTypeID(windows) == CFArrayGetTypeID()) {
+        for (CFIndex i = 0; i < CFArrayGetCount(windows); i++) {
+            AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(windows, i);
+            uint32_t candidate = 0;
+            if (getWindow(win, &candidate) == kAXErrorSuccess && candidate == windowID) {
+                AXUIElementSetMessagingTimeout(win, 0.05f);
+                AXError raised = AXUIElementPerformAction(win, kAXRaiseAction);
+                AXUIElementSetAttributeValue(win, kAXMainAttribute, kCFBooleanTrue);
+                AXError activated = AXUIElementSetAttributeValue(app, kAXFrontmostAttribute, kCFBooleanTrue);
+                focused = raised == kAXErrorSuccess && activated == kAXErrorSuccess;
+                break;
+            }
+        }
+    }
+    if (windows) {
+        CFRelease(windows);
+    }
+    CFRelease(app);
+    return focused;
+}
+
+// All switches and focus callbacks run on the main run loop. A newer move
+// replaces the old request so it cannot raise a window on a previous Space.
+static CFRunLoopTimerRef focusTimer;
+static uint32_t focusWindowID;
+static unsigned int focusTarget;
+static uint64_t focusStart;
+
+static void cancel_pending_focus(void) {
+    if (!focusTimer) return;
+    CFRunLoopTimerInvalidate(focusTimer);
+    CFRelease(focusTimer);
+    focusTimer = NULL;
+}
+
+bool iss_window_focus_pending(void) {
+    if (!focusTimer) return false;
+    double elapsed = (double)(now_ns() - focusStart) / NSEC_PER_SEC;
+    // Let a new click or keystroke (including Cmd+Tab) override the request.
+    if (elapsed >= 0.35 ||
+        CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGEventKeyDown) < elapsed ||
+        CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGEventLeftMouseDown) < elapsed) {
+        cancel_pending_focus();
+        return false;
+    }
+    return true;
+}
+
+void iss_try_pending_focus(void) {
+    if (!iss_window_focus_pending()) return;
+    ISSSpaceInfo info;
+    if (iss_get_space_info(&info) && info.currentIndex == focusTarget &&
+        focus_window_by_id(focusWindowID)) {
+        cancel_pending_focus();
+    }
+}
+
+static void focus_window_timer_fired(CFRunLoopTimerRef timer, void *info) {
+    (void)info;
+    if (timer == focusTimer) iss_try_pending_focus();
+}
+
+static void schedule_focus_window(uint32_t windowID, unsigned int targetIndex) {
+    cancel_pending_focus();
+    focusWindowID = windowID;
+    focusTarget = targetIndex;
+    focusStart = now_ns();
+    // Space notifications normally complete the move. Retry only while the
+    // window is still becoming visible or the notification is missing.
+    focusTimer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 0.04,
+                                      0.05, 0, 0, focus_window_timer_fired, NULL);
+    if (focusTimer) CFRunLoopAddTimer(CFRunLoopGetMain(), focusTimer, kCFRunLoopCommonModes);
+}
+
+static bool move_window_to_space_index(uint32_t windowID, unsigned int targetIndex) {
+    if (windowID == 0 || !iss_bridged_available() || !cgs_symbols_available()) {
+        return false;
+    }
+
+    CGSConnectionID connection = CGSMainConnectionID();
+    if (connection == 0) {
+        return false;
+    }
+
+    // Check which space the window currently lives on
+    CGSSpaceID windowSpaceID = 0;
+    if (&CGSCopySpacesForWindows != NULL) {
+        CFNumberRef winNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &windowID);
+        CFArrayRef winArr = CFArrayCreate(NULL, (const void **)&winNum, 1, &kCFTypeArrayCallBacks);
+        CFRelease(winNum);
+        CFArrayRef winSpaces = CGSCopySpacesForWindows(connection, 0x7, winArr);
+        CFRelease(winArr);
+        if (winSpaces) {
+            if (CFArrayGetCount(winSpaces) > 0) {
+                CFNumberRef spNum = (CFNumberRef)CFArrayGetValueAtIndex(winSpaces, 0);
+                if (spNum && CFGetTypeID(spNum) == CFNumberGetTypeID()) {
+                    CFNumberGetValue(spNum, kCFNumberSInt64Type, &windowSpaceID);
+                }
+            }
+            CFRelease(winSpaces);
+        }
+    }
+
+    CFArrayRef displays = CGSCopyManagedDisplaySpaces(connection, NULL);
+    if (!displays) {
+        return false;
+    }
+
+    CFDictionaryRef targetDisplay = NULL;
+    CFIndex displayCount = CFArrayGetCount(displays);
+    if (windowSpaceID != 0) {
+        for (CFIndex d = 0; d < displayCount && !targetDisplay; d++) {
+            CFDictionaryRef displayDict = (CFDictionaryRef)CFArrayGetValueAtIndex(displays, d);
+            if (!displayDict || CFGetTypeID(displayDict) != CFDictionaryGetTypeID()) continue;
+            CFArrayRef spaces = (CFArrayRef)CFDictionaryGetValue(displayDict, CFSTR("Spaces"));
+            if (!spaces || CFGetTypeID(spaces) != CFArrayGetTypeID()) continue;
+            CFIndex sc = CFArrayGetCount(spaces);
+            for (CFIndex s = 0; s < sc; s++) {
+                CFDictionaryRef spaceDict = (CFDictionaryRef)CFArrayGetValueAtIndex(spaces, s);
+                if (!spaceDict || CFGetTypeID(spaceDict) != CFDictionaryGetTypeID()) continue;
+                CFNumberRef idNum = (CFNumberRef)CFDictionaryGetValue(spaceDict, CFSTR("id64"));
+                CGSSpaceID cid = 0;
+                if (idNum && CFGetTypeID(idNum) == CFNumberGetTypeID() &&
+                    CFNumberGetValue(idNum, kCFNumberSInt64Type, &cid) && cid == windowSpaceID) {
+                    targetDisplay = displayDict;
+                    break;
+                }
+            }
+        }
+    }
+    if (!targetDisplay && displayCount > 0) {
+        targetDisplay = (CFDictionaryRef)CFArrayGetValueAtIndex(displays, 0);
+    }
+
+    CGSSpaceID targetSpaceID = 0;
+    int targetSpaceType = 0;
+    bool foundTarget = false;
+
+    if (targetDisplay) {
+        CFArrayRef spaces = (CFArrayRef)CFDictionaryGetValue(targetDisplay, CFSTR("Spaces"));
+        if (spaces && CFGetTypeID(spaces) == CFArrayGetTypeID()) {
+            CFIndex sc = CFArrayGetCount(spaces);
+            unsigned int idx = 0;
+            for (CFIndex s = 0; s < sc; s++) {
+                CFDictionaryRef spaceDict = (CFDictionaryRef)CFArrayGetValueAtIndex(spaces, s);
+                if (!spaceDict || CFGetTypeID(spaceDict) != CFDictionaryGetTypeID()) continue;
+                CFNumberRef idNum = (CFNumberRef)CFDictionaryGetValue(spaceDict, CFSTR("id64"));
+                CGSSpaceID cid = 0;
+                if (!idNum || CFGetTypeID(idNum) != CFNumberGetTypeID() ||
+                    !CFNumberGetValue(idNum, kCFNumberSInt64Type, &cid)) {
+                    continue;
+                }
+                if (idx == targetIndex) {
+                    targetSpaceID = cid;
+                    CFNumberRef typeNum = (CFNumberRef)CFDictionaryGetValue(spaceDict, CFSTR("type"));
+                    if (typeNum && CFGetTypeID(typeNum) == CFNumberGetTypeID()) {
+                        CFNumberGetValue(typeNum, kCFNumberIntType, &targetSpaceType);
+                    }
+                    foundTarget = true;
+                    break;
+                }
+                idx++;
+            }
+        }
+    }
+
+    CFRelease(displays);
+
+    // Only move into regular user spaces (type == 0), not fullscreen spaces.
+    if (!foundTarget || targetSpaceID == 0 || targetSpaceType != 0) {
+        return false;
+    }
+
+    if (windowSpaceID == targetSpaceID) {
+        return true;
+    }
+
+    return iss_bridged_move_window(windowID, targetSpaceID);
+}
+
+static void handle_drag_release_focus(uint32_t windowID) {
+    ISSSpaceInfo info;
+    if (iss_get_space_info(&info)) {
+        schedule_focus_window(windowID, effective_index(&info));
+    } else {
+        focus_window_by_id(windowID);
+    }
+}
+
+static void handle_edge_drag_switch(uint32_t windowID, ISSDirection direction) {
+    ISSSpaceInfo info;
+    if (!iss_get_space_info(&info)) {
+        return;
+    }
+    if (iss_should_block_switch(&info, direction)) {
+        return;
+    }
+
+    unsigned int current = effective_index(&info);
+    unsigned int target = (direction == ISSDirectionLeft) ? (current - 1) : (current + 1);
+
+    if (!move_window_to_space_index(windowID, target)) {
+        return;
+    }
+
+    cancel_pending_focus();
+    // Always play a visible slide animation for horizontal edge-drag even when
+    // global Animation Speed is Instant, so you can see where you moved.
+    double edgeVelocity = (gestureSpeed >= kInstantSpeedThreshold) ? 50.0 : gestureSpeed;
+    if (iss_perform_switch_gesture(direction, edgeVelocity)) {
+        set_prediction(info.displayID, target);
+        iss_drag_mark_window_moved(windowID);
+        if (switchCallback) { switchCallback(target); }
+    }
+}
+
+bool iss_move_focused_window_to_index(unsigned int targetIndex, bool followWindow) {
+    uint32_t windowID = get_focused_window_id();
+    if (windowID == 0) {
+        return false;
+    }
+
+    if (!move_window_to_space_index(windowID, targetIndex)) {
+        return false;
+    }
+
+    cancel_pending_focus();
+    if (followWindow) {
+        if (!iss_switch_to_index_internal(targetIndex, false)) return false;
+        schedule_focus_window(windowID, targetIndex);
+    }
+
+    return true;
+}
+
+void iss_set_edge_drag_enabled(bool enabled) {
+    iss_drag_set_edge_enabled(enabled);
+}
+
+void iss_set_top_edge_mission_control_enabled(bool enabled) {
+    iss_drag_set_top_edge_enabled(enabled);
+}
+
+void iss_set_carry_held_window_enabled(bool enabled) {
+    iss_drag_set_carry_enabled(enabled);
+}
+
+static void minimize_windows_for_pid(pid_t pid, const uint32_t *windowIDs, size_t count) {
+    AXGetWindowFn getWindow = resolve_ax_get_window();
+    if (!getWindow || pid <= 0 || !windowIDs || count == 0) {
+        return;
+    }
+
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    if (!app) {
+        return;
+    }
+    AXUIElementSetMessagingTimeout(app, 0.25f);
+
+    CFArrayRef windows = NULL;
+    if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, (CFTypeRef *)&windows) == kAXErrorSuccess &&
+        windows && CFGetTypeID(windows) == CFArrayGetTypeID()) {
+        CFIndex axCount = CFArrayGetCount(windows);
+        for (CFIndex i = 0; i < axCount; i++) {
+            AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(windows, i);
+            uint32_t wid = 0;
+            if (getWindow(win, &wid) != kAXErrorSuccess || wid == 0) {
+                continue;
+            }
+            for (size_t j = 0; j < count; j++) {
+                if (windowIDs[j] == wid) {
+                    AXUIElementSetAttributeValue(win, kAXMinimizedAttribute, kCFBooleanTrue);
+                    break;
+                }
+            }
+        }
+    }
+    if (windows) {
+        CFRelease(windows);
+    }
+    CFRelease(app);
+}
+
+typedef struct {
+    pid_t pid;
+    bool hasCurrentSpaceWindow;
+    bool hasOtherSpaceWindow;
+    uint32_t currentSpaceWindows[64];
+    size_t currentSpaceWindowCount;
+} ISSHideAppEntry;
+
+bool iss_hide_others_in_current_space(pid_t frontmostPid,
+                                      ISSPidCheckCallback isRegularApp,
+                                      ISSHideAppCallback hideApp) {
+    if (!cgs_symbols_available() || &CGSCopySpacesForWindows == NULL || !hideApp) {
+        return false;
+    }
+
+    CGSConnectionID connection = CGSMainConnectionID();
+    if (connection == 0) {
+        return false;
+    }
+
+    // Prefer the space containing the currently focused window (handles multi-monitor accurately),
+    // falling back to the global active space.
+    CGSSpaceID currentSpaceID = 0;
+    uint32_t focusedWinID = get_focused_window_id();
+    if (focusedWinID != 0) {
+        CFNumberRef winNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &focusedWinID);
+        CFArrayRef winArr = CFArrayCreate(NULL, (const void **)&winNum, 1, &kCFTypeArrayCallBacks);
+        CFRelease(winNum);
+        CFArrayRef winSpaces = CGSCopySpacesForWindows(connection, 0x7, winArr);
+        CFRelease(winArr);
+        if (winSpaces) {
+            if (CFArrayGetCount(winSpaces) == 1) {
+                CFNumberRef spNum = (CFNumberRef)CFArrayGetValueAtIndex(winSpaces, 0);
+                if (spNum && CFGetTypeID(spNum) == CFNumberGetTypeID()) {
+                    CFNumberGetValue(spNum, kCFNumberSInt64Type, &currentSpaceID);
+                }
+            }
+            CFRelease(winSpaces);
+        }
+    }
+    if (currentSpaceID == 0) {
+        currentSpaceID = CGSGetActiveSpace(connection);
+    }
+    if (currentSpaceID == 0) {
+        return false;
+    }
+
+    CFArrayRef windowList = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID);
+    if (!windowList) {
+        return false;
+    }
+
+    const pid_t selfPid = getpid();
+    ISSHideAppEntry entries[128];
+    size_t entryCount = 0;
+
+    CFIndex totalWins = CFArrayGetCount(windowList);
+    for (CFIndex i = 0; i < totalWins; i++) {
+        CFDictionaryRef winDict = (CFDictionaryRef)CFArrayGetValueAtIndex(windowList, i);
+        if (!winDict || CFGetTypeID(winDict) != CFDictionaryGetTypeID()) continue;
+
+        CFNumberRef ownerPidNum = (CFNumberRef)CFDictionaryGetValue(winDict, kCGWindowOwnerPID);
+        int ownerPidInt = 0;
+        if (!ownerPidNum || !CFNumberGetValue(ownerPidNum, kCFNumberIntType, &ownerPidInt)) continue;
+        pid_t ownerPid = (pid_t)ownerPidInt;
+        if (ownerPid <= 0 || ownerPid == frontmostPid || ownerPid == selfPid) continue;
+
+        CFNumberRef layerNum = (CFNumberRef)CFDictionaryGetValue(winDict, kCGWindowLayer);
+        int layer = -1;
+        if (!layerNum || !CFNumberGetValue(layerNum, kCFNumberIntType, &layer) || layer != 0) continue;
+
+        CFNumberRef alphaNum = (CFNumberRef)CFDictionaryGetValue(winDict, kCGWindowAlpha);
+        if (alphaNum && CFGetTypeID(alphaNum) == CFNumberGetTypeID()) {
+            double alpha = 1.0;
+            if (CFNumberGetValue(alphaNum, kCFNumberDoubleType, &alpha) && alpha <= 0.0) continue;
+        }
+
+        CFDictionaryRef boundsDict = (CFDictionaryRef)CFDictionaryGetValue(winDict, kCGWindowBounds);
+        if (boundsDict && CFGetTypeID(boundsDict) == CFDictionaryGetTypeID()) {
+            CGRect bounds = CGRectZero;
+            if (CGRectMakeWithDictionaryRepresentation(boundsDict, &bounds)) {
+                if (bounds.size.width < 10.0 || bounds.size.height < 10.0) continue;
+            }
+        }
+
+        CFNumberRef winNum = (CFNumberRef)CFDictionaryGetValue(winDict, kCGWindowNumber);
+        uint32_t wid = 0;
+        if (!winNum || !CFNumberGetValue(winNum, kCFNumberSInt32Type, &wid) || wid == 0) continue;
+
+        // Check if this window is onscreen (visible, un-minimized, un-hidden)
+        bool isOnscreen = false;
+        CFBooleanRef onscreenVal = (CFBooleanRef)CFDictionaryGetValue(winDict, kCGWindowIsOnscreen);
+        if (onscreenVal && CFGetTypeID(onscreenVal) == CFBooleanGetTypeID()) {
+            isOnscreen = CFBooleanGetValue(onscreenVal);
+        }
+
+        // Find or allocate entry for ownerPid
+        ISSHideAppEntry *entry = NULL;
+        for (size_t e = 0; e < entryCount; e++) {
+            if (entries[e].pid == ownerPid) {
+                entry = &entries[e];
+                break;
+            }
+        }
+        if (!entry) {
+            if (isRegularApp && !isRegularApp(ownerPid)) continue;
+            if (entryCount >= 128) continue;
+            entry = &entries[entryCount++];
+            memset(entry, 0, sizeof(*entry));
+            entry->pid = ownerPid;
+        }
+
+        CFArrayRef winArr = CFArrayCreate(NULL, (const void **)&winNum, 1, &kCFTypeArrayCallBacks);
+        CFArrayRef winSpaces = CGSCopySpacesForWindows(connection, 0x7, winArr);
+        CFRelease(winArr);
+        if (!winSpaces) continue;
+
+        bool onCurrent = false;
+        bool onOther = false;
+        CFIndex spCount = CFArrayGetCount(winSpaces);
+        for (CFIndex s = 0; s < spCount; s++) {
+            CFNumberRef spNum = (CFNumberRef)CFArrayGetValueAtIndex(winSpaces, s);
+            CGSSpaceID sid = 0;
+            if (spNum && CFGetTypeID(spNum) == CFNumberGetTypeID() &&
+                CFNumberGetValue(spNum, kCFNumberSInt64Type, &sid)) {
+                if (sid == currentSpaceID) {
+                    onCurrent = true;
+                } else {
+                    onOther = true;
+                }
+            }
+        }
+        CFRelease(winSpaces);
+
+        if (onOther) {
+            entry->hasOtherSpaceWindow = true;
+        }
+        if (onCurrent && !onOther && isOnscreen) {
+            entry->hasCurrentSpaceWindow = true;
+            if (entry->currentSpaceWindowCount < 64) {
+                entry->currentSpaceWindows[entry->currentSpaceWindowCount++] = wid;
+            }
+        }
+    }
+    CFRelease(windowList);
+
+    for (size_t e = 0; e < entryCount; e++) {
+        if (!entries[e].hasCurrentSpaceWindow) {
+            continue;
+        }
+        if (!entries[e].hasOtherSpaceWindow) {
+            hideApp(entries[e].pid);
+        } else {
+            minimize_windows_for_pid(entries[e].pid,
+                                     entries[e].currentSpaceWindows,
+                                     entries[e].currentSpaceWindowCount);
+        }
+    }
+
+    return true;
 }

@@ -13,6 +13,16 @@ final class GeneralSettingsViewController: NSViewController {
     checkboxWithTitle: "Show on-screen display in Mission Control", target: nil, action: nil)
   private let swipeOverrideCheckbox = NSButton(
     checkboxWithTitle: "Override swipe gesture", target: nil, action: nil)
+  private let switchOnAppActivationCheckbox = NSButton(
+    checkboxWithTitle: "Switch space on Cmd+Tab / app activation", target: nil, action: nil)
+  private let followMovedWindowCheckbox = NSButton(
+    checkboxWithTitle: "Follow window when moving to another space", target: nil, action: nil)
+  private let edgeDragSwitchCheckbox = NSButton(
+    checkboxWithTitle: "Drag window to screen edge to switch space", target: nil, action: nil)
+  private let topEdgeMissionControlCheckbox = NSButton(
+    checkboxWithTitle: "Drag window to top edge to open Mission Control", target: nil, action: nil)
+  private let carryHeldWindowCheckbox = NSButton(
+    checkboxWithTitle: "Carry held window when switching spaces", target: nil, action: nil)
   private let animationSpeedPopup = NSPopUpButton()
   private let animationSpeedLabel = NSTextField(labelWithString: "Animation Speed:")
   private let launchAtLoginCheckbox = NSButton(
@@ -53,6 +63,16 @@ final class GeneralSettingsViewController: NSViewController {
     showOSDInMissionControlCheckbox.action = #selector(showOSDInMissionControlChanged)
     swipeOverrideCheckbox.target = self
     swipeOverrideCheckbox.action = #selector(swipeOverrideChanged)
+    switchOnAppActivationCheckbox.target = self
+    switchOnAppActivationCheckbox.action = #selector(switchOnAppActivationChanged)
+    followMovedWindowCheckbox.target = self
+    followMovedWindowCheckbox.action = #selector(followMovedWindowChanged)
+    edgeDragSwitchCheckbox.target = self
+    edgeDragSwitchCheckbox.action = #selector(edgeDragSwitchChanged)
+    topEdgeMissionControlCheckbox.target = self
+    topEdgeMissionControlCheckbox.action = #selector(topEdgeMissionControlChanged)
+    carryHeldWindowCheckbox.target = self
+    carryHeldWindowCheckbox.action = #selector(carryHeldWindowChanged)
     animationSpeedPopup.target = self
     animationSpeedPopup.action = #selector(animationSpeedChanged)
     launchAtLoginCheckbox.target = self
@@ -69,6 +89,21 @@ final class GeneralSettingsViewController: NSViewController {
     formView.addRow(label: systemLabel, control: launchAtLoginCheckbox)
     formView.addRow(label: nil, control: hideMenuBarIconCheckbox)
     formView.addRow(label: nil, control: swipeOverrideCheckbox)
+
+    let appActivationTitle = NSMutableAttributedString(string: "Switch space on Cmd+Tab / app activation\n")
+    let appActivationSublabel = NSAttributedString(
+      string: "Turn off macOS \"When switching to an application, switch to a Space\" in Desktop & Dock",
+      attributes: [
+        .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+        .foregroundColor: NSColor.secondaryLabelColor
+      ])
+    appActivationTitle.append(appActivationSublabel)
+    switchOnAppActivationCheckbox.attributedTitle = appActivationTitle
+    formView.addRow(label: nil, control: switchOnAppActivationCheckbox)
+    formView.addRow(label: nil, control: followMovedWindowCheckbox)
+    formView.addRow(label: nil, control: edgeDragSwitchCheckbox)
+    formView.addRow(label: nil, control: topEdgeMissionControlCheckbox)
+    formView.addRow(label: nil, control: carryHeldWindowCheckbox)
 
     let experimentalTitle = NSMutableAttributedString(string: "Enable Mission Control/Exposé detection\n")
     let sublabel = NSAttributedString(
@@ -123,6 +158,11 @@ final class GeneralSettingsViewController: NSViewController {
 
     hideMenuBarIconCheckbox.state = defaults.bool(forKey: "hideMenuBarIcon") ? .on : .off
     swipeOverrideCheckbox.state = defaults.bool(forKey: "swipeOverride") ? .on : .off
+    switchOnAppActivationCheckbox.state = (defaults.object(forKey: "switchSpaceOnAppActivation") as? Bool ?? true) ? .on : .off
+    followMovedWindowCheckbox.state = (defaults.object(forKey: "followMovedWindow") as? Bool ?? true) ? .on : .off
+    edgeDragSwitchCheckbox.state = defaults.bool(forKey: "edgeDragSwitch") ? .on : .off
+    topEdgeMissionControlCheckbox.state = (defaults.object(forKey: "topEdgeMissionControl") as? Bool ?? true) ? .on : .off
+    carryHeldWindowCheckbox.state = (defaults.object(forKey: "carryHeldWindow") as? Bool ?? true) ? .on : .off
 
     let animationSpeedValue = defaults.double(forKey: "gestureSpeed")
     if animationSpeedValue > 0 {
@@ -169,6 +209,32 @@ final class GeneralSettingsViewController: NSViewController {
     let isEnabled = sender.state == .on
     defaults.set(isEnabled, forKey: "swipeOverride")
     iss_set_swipe_override(isEnabled)
+  }
+
+  @objc private func switchOnAppActivationChanged(_ sender: NSButton) {
+    defaults.set(sender.state == .on, forKey: "switchSpaceOnAppActivation")
+  }
+
+  @objc private func followMovedWindowChanged(_ sender: NSButton) {
+    defaults.set(sender.state == .on, forKey: "followMovedWindow")
+  }
+
+  @objc private func edgeDragSwitchChanged(_ sender: NSButton) {
+    let isEnabled = sender.state == .on
+    defaults.set(isEnabled, forKey: "edgeDragSwitch")
+    iss_set_edge_drag_enabled(isEnabled)
+  }
+
+  @objc private func topEdgeMissionControlChanged(_ sender: NSButton) {
+    let isEnabled = sender.state == .on
+    defaults.set(isEnabled, forKey: "topEdgeMissionControl")
+    iss_set_top_edge_mission_control_enabled(isEnabled)
+  }
+
+  @objc private func carryHeldWindowChanged(_ sender: NSButton) {
+    let isEnabled = sender.state == .on
+    defaults.set(isEnabled, forKey: "carryHeldWindow")
+    iss_set_carry_held_window_enabled(isEnabled)
   }
 
   @objc private func animationSpeedChanged(_ sender: NSPopUpButton) {

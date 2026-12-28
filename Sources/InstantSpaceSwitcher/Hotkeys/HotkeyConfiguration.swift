@@ -101,6 +101,13 @@ struct HotkeyCombination: Codable, Equatable {
     keyEquivalent: "-" 
   )
 
+  static let defaultHideOthersInCurrentSpace = HotkeyCombination(
+    keyCode: UInt32(kVK_ANSI_H),
+    modifiers: UInt32(cmdKey) | UInt32(optionKey),
+    displayKey: "H",
+    keyEquivalent: "h"
+  )
+
   static func defaultForSpace(_ number: Int) -> HotkeyCombination {
     let keyCode: UInt32
     let displayKey: String
@@ -164,6 +171,16 @@ struct HotkeyCombination: Codable, Equatable {
       modifiers: defaultModifierMask,
       displayKey: displayKey,
       keyEquivalent: keyEquivalent
+    )
+  }
+
+  static func defaultForMoveToSpace(_ number: Int) -> HotkeyCombination {
+    let base = defaultForSpace(number)
+    return HotkeyCombination(
+      keyCode: base.keyCode,
+      modifiers: UInt32(optionKey) | UInt32(shiftKey),
+      displayKey: base.displayKey,
+      keyEquivalent: base.keyEquivalent
     )
   }
 
@@ -331,6 +348,67 @@ enum HotkeyIdentifier: String, CaseIterable {
   case space6, space7, space8, space9, space10
   case space11, space12, space13, space14, space15, space16
   case lastSpace
+  case moveToSpace1, moveToSpace2, moveToSpace3, moveToSpace4, moveToSpace5
+  case moveToSpace6, moveToSpace7, moveToSpace8, moveToSpace9, moveToSpace10
+  case hideOthersInCurrentSpace
+
+  static let spaceIdentifiers: [HotkeyIdentifier] = [
+    .space1, .space2, .space3, .space4, .space5, .space6, .space7, .space8,
+    .space9, .space10, .space11, .space12, .space13, .space14, .space15, .space16,
+  ]
+
+  var spaceIndex: Int? { Self.spaceIdentifiers.firstIndex(of: self) }
+
+  static let moveToSpaceIdentifiers: [HotkeyIdentifier] = [
+    .moveToSpace1, .moveToSpace2, .moveToSpace3, .moveToSpace4, .moveToSpace5,
+    .moveToSpace6, .moveToSpace7, .moveToSpace8, .moveToSpace9, .moveToSpace10,
+  ]
+
+  var moveToSpaceNumber: Int? {
+    switch self {
+    case .moveToSpace1: return 1
+    case .moveToSpace2: return 2
+    case .moveToSpace3: return 3
+    case .moveToSpace4: return 4
+    case .moveToSpace5: return 5
+    case .moveToSpace6: return 6
+    case .moveToSpace7: return 7
+    case .moveToSpace8: return 8
+    case .moveToSpace9: return 9
+    case .moveToSpace10: return 10
+    default: return nil
+    }
+  }
+
+  var defaultCombination: HotkeyCombination {
+    switch self {
+    case .left: return .defaultLeft
+    case .right: return .defaultRight
+    case .space1: return .defaultForSpace(1)
+    case .space2: return .defaultForSpace(2)
+    case .space3: return .defaultForSpace(3)
+    case .space4: return .defaultForSpace(4)
+    case .space5: return .defaultForSpace(5)
+    case .space6: return .defaultForSpace(6)
+    case .space7: return .defaultForSpace(7)
+    case .space8: return .defaultForSpace(8)
+    case .space9: return .defaultForSpace(9)
+    case .space10: return .defaultForSpace(10)
+    case .space11: return .defaultForSpace(11)
+    case .space12: return .defaultForSpace(12)
+    case .space13: return .defaultForSpace(13)
+    case .space14: return .defaultForSpace(14)
+    case .space15: return .defaultForSpace(15)
+    case .space16: return .defaultForSpace(16)
+    case .lastSpace: return .defaultLastSpace
+    case .hideOthersInCurrentSpace: return .defaultHideOthersInCurrentSpace
+    default:
+      if let number = moveToSpaceNumber {
+        return .defaultForMoveToSpace(number)
+      }
+      return .defaultLeft
+    }
+  }
   
   var displayName: String {
     switch self {
@@ -353,6 +431,17 @@ enum HotkeyIdentifier: String, CaseIterable {
     case .space15: return "Switch to space 15"
     case .space16: return "Switch to space 16"
     case .lastSpace: return "Switch to last used space"
+    case .moveToSpace1: return "Move window to space 1"
+    case .moveToSpace2: return "Move window to space 2"
+    case .moveToSpace3: return "Move window to space 3"
+    case .moveToSpace4: return "Move window to space 4"
+    case .moveToSpace5: return "Move window to space 5"
+    case .moveToSpace6: return "Move window to space 6"
+    case .moveToSpace7: return "Move window to space 7"
+    case .moveToSpace8: return "Move window to space 8"
+    case .moveToSpace9: return "Move window to space 9"
+    case .moveToSpace10: return "Move window to space 10"
+    case .hideOthersInCurrentSpace: return "Hide other apps in current space"
     }
   }
 }
@@ -379,6 +468,8 @@ final class HotkeyStore: ObservableObject {
   @Published private(set) var space15Hotkey: HotkeyCombination
   @Published private(set) var space16Hotkey: HotkeyCombination
   @Published private(set) var spaceLastSpaceHotkey: HotkeyCombination
+  @Published private(set) var moveToSpaceHotkeys: [Int: HotkeyCombination] = [:]
+  @Published private(set) var hideOthersInCurrentSpaceHotkey: HotkeyCombination
   @Published private(set) var enabledStates: [HotkeyIdentifier: Bool] = [:]
 
   private let defaults: UserDefaults
@@ -404,6 +495,14 @@ final class HotkeyStore: ObservableObject {
     space15Hotkey = defaults.hotkey(forKey: DefaultsKey.space15.rawValue) ?? .defaultForSpace(15)
     space16Hotkey = defaults.hotkey(forKey: DefaultsKey.space16.rawValue) ?? .defaultForSpace(16)
     spaceLastSpaceHotkey = defaults.hotkey(forKey: DefaultsKey.lastSpace.rawValue) ?? .defaultLastSpace
+
+    hideOthersInCurrentSpaceHotkey =
+      defaults.hotkey(forKey: DefaultsKey.hideOthersInCurrentSpace.rawValue)
+      ?? .defaultHideOthersInCurrentSpace
+    for number in 1...10 {
+      let key = "hotkey.moveToSpace\(number)"
+      moveToSpaceHotkeys[number] = defaults.hotkey(forKey: key) ?? .defaultForMoveToSpace(number)
+    }
 
     for identifier in HotkeyIdentifier.allCases {
       let key = "enabled.\(identifier.rawValue)"
@@ -489,6 +588,16 @@ final class HotkeyStore: ObservableObject {
       guard combination != spaceLastSpaceHotkey else { return }
       spaceLastSpaceHotkey = combination
       defaults.setHotkey(combination, forKey: DefaultsKey.lastSpace.rawValue)
+    case .hideOthersInCurrentSpace:
+      guard combination != hideOthersInCurrentSpaceHotkey else { return }
+      hideOthersInCurrentSpaceHotkey = combination
+      defaults.setHotkey(combination, forKey: DefaultsKey.hideOthersInCurrentSpace.rawValue)
+    default:
+      if let number = identifier.moveToSpaceNumber {
+        guard combination != moveToSpaceHotkeys[number] else { return }
+        moveToSpaceHotkeys[number] = combination
+        defaults.setHotkey(combination, forKey: "hotkey.moveToSpace\(number)")
+      }
     }
   }
 
@@ -532,6 +641,14 @@ final class HotkeyStore: ObservableObject {
     defaults.setHotkey(space15Hotkey, forKey: DefaultsKey.space15.rawValue)
     defaults.setHotkey(space16Hotkey, forKey: DefaultsKey.space16.rawValue)
     defaults.setHotkey(spaceLastSpaceHotkey, forKey: DefaultsKey.lastSpace.rawValue)
+
+    for number in 1...10 {
+      let combo = HotkeyCombination.defaultForMoveToSpace(number)
+      moveToSpaceHotkeys[number] = combo
+      defaults.setHotkey(combo, forKey: "hotkey.moveToSpace\(number)")
+    }
+    hideOthersInCurrentSpaceHotkey = .defaultHideOthersInCurrentSpace
+    defaults.setHotkey(hideOthersInCurrentSpaceHotkey, forKey: DefaultsKey.hideOthersInCurrentSpace.rawValue)
   }
 
   func combination(for identifier: HotkeyIdentifier) -> HotkeyCombination {
@@ -555,6 +672,12 @@ final class HotkeyStore: ObservableObject {
     case .space15: return space15Hotkey
     case .space16: return space16Hotkey
     case .lastSpace: return spaceLastSpaceHotkey
+    case .hideOthersInCurrentSpace: return hideOthersInCurrentSpaceHotkey
+    default:
+      if let number = identifier.moveToSpaceNumber {
+        return moveToSpaceHotkeys[number] ?? .defaultForMoveToSpace(number)
+      }
+      return .defaultLeft
     }
   }
 
@@ -588,6 +711,7 @@ final class HotkeyStore: ObservableObject {
     case space15 = "hotkey.space15"
     case space16 = "hotkey.space16"
     case lastSpace = "hotkey.lastSpace"
+    case hideOthersInCurrentSpace = "hotkey.hideOthersInCurrentSpace"
   }
 }
 

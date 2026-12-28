@@ -13,6 +13,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   private var cancellables = Set<AnyCancellable>()
   private var spaceChangeObserver: Any?
   private var appActivationObserver: Any?
+  private var suppressAppActivationUntil: Date = .distantPast
+  private var activationGuardStart: Date = .distantPast
+  private var lastRegularAppPid: pid_t = 0
+  private var pendingSwitchApp: NSRunningApplication?
+  private var pendingSwitchPreviousPid: pid_t = 0
+  private var pendingSwitchTargetIndex: UInt32?
+  private var pendingSwitchDeadline: Date = .distantPast
+  private var pendingSwitchGeneration: UInt64 = 0
 
   func applicationWillFinishLaunching(_ notification: Notification) {
     NSAppleEventManager.shared().setEventHandler(
@@ -48,8 +56,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       iss_set_overlay_detection_enabled(true)
     }
 
+    iss_set_edge_drag_enabled(UserDefaults.standard.bool(forKey: "edgeDragSwitch"))
+    iss_set_top_edge_mission_control_enabled(UserDefaults.standard.object(forKey: "topEdgeMissionControl") as? Bool ?? true)
+    iss_set_carry_held_window_enabled(UserDefaults.standard.object(forKey: "carryHeldWindow") as? Bool ?? true)
+
     iss_set_switch_callback { newSpaceIndex in
       DispatchQueue.main.async {
+        if let delegate = NSApp.delegate as? AppDelegate {
+          delegate.handleExternalSwitchCallback()
+        }
         OSDWindow.shared.show(message: "\(newSpaceIndex + 1)")
       }
     }
@@ -188,71 +203,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   private func bindHotkeys() {
-    hotkeyStore.$leftHotkey.receive(on: RunLoop.main).sink { [weak self] in
-      self?.registerHotkey(for: .left, combination: $0)
-    }.store(in: &cancellables)
-    hotkeyStore.$rightHotkey.receive(on: RunLoop.main).sink { [weak self] in
-      self?.registerHotkey(for: .right, combination: $0)
-    }.store(in: &cancellables)
-    hotkeyStore.$space1Hotkey.receive(on: RunLoop.main).sink { [weak self] in
-      self?.registerHotkey(for: .space1, combination: $0)
-    }.store(in: &cancellables)
-    hotkeyStore.$space2Hotkey.receive(on: RunLoop.main).sink { [weak self] in
-      self?.registerHotkey(for: .space2, combination: $0)
-    }.store(in: &cancellables)
-    hotkeyStore.$space3Hotkey.receive(on: RunLoop.main).sink { [weak self] in
-      self?.registerHotkey(for: .space3, combination: $0)
-    }.store(in: &cancellables)
-    hotkeyStore.$space4Hotkey.receive(on: RunLoop.main).sink { [weak self] in
-      self?.registerHotkey(for: .space4, combination: $0)
-    }.store(in: &cancellables)
-    hotkeyStore.$space5Hotkey.receive(on: RunLoop.main).sink { [weak self] in
-      self?.registerHotkey(for: .space5, combination: $0)
-    }.store(in: &cancellables)
-    hotkeyStore.$space6Hotkey.receive(on: RunLoop.main).sink { [weak self] in
-      self?.registerHotkey(for: .space6, combination: $0)
-    }.store(in: &cancellables)
-    hotkeyStore.$space7Hotkey.receive(on: RunLoop.main).sink { [weak self] in
-      self?.registerHotkey(for: .space7, combination: $0)
-    }.store(in: &cancellables)
-    hotkeyStore.$space8Hotkey.receive(on: RunLoop.main).sink { [weak self] in
-      self?.registerHotkey(for: .space8, combination: $0)
-    }.store(in: &cancellables)
-    hotkeyStore.$space9Hotkey.receive(on: RunLoop.main).sink { [weak self] in
-      self?.registerHotkey(for: .space9, combination: $0)
-    }.store(in: &cancellables)
-    hotkeyStore.$space10Hotkey.receive(on: RunLoop.main).sink { [weak self] in
-      self?.registerHotkey(for: .space10, combination: $0)
-    }.store(in: &cancellables)
-    hotkeyStore.$space11Hotkey.receive(on: RunLoop.main).sink { [weak self] in
-      self?.registerHotkey(for: .space11, combination: $0)
-    }.store(in: &cancellables)
-    hotkeyStore.$space12Hotkey.receive(on: RunLoop.main).sink { [weak self] in
-      self?.registerHotkey(for: .space12, combination: $0)
-    }.store(in: &cancellables)
-    hotkeyStore.$space13Hotkey.receive(on: RunLoop.main).sink { [weak self] in
-      self?.registerHotkey(for: .space13, combination: $0)
-    }.store(in: &cancellables)
-    hotkeyStore.$space14Hotkey.receive(on: RunLoop.main).sink { [weak self] in
-      self?.registerHotkey(for: .space14, combination: $0)
-    }.store(in: &cancellables)
-    hotkeyStore.$space15Hotkey.receive(on: RunLoop.main).sink { [weak self] in
-      self?.registerHotkey(for: .space15, combination: $0)
-    }.store(in: &cancellables)
-    hotkeyStore.$space16Hotkey.receive(on: RunLoop.main).sink { [weak self] in
-      self?.registerHotkey(for: .space16, combination: $0)
-    }.store(in: &cancellables)
-    hotkeyStore.$spaceLastSpaceHotkey.receive(on: RunLoop.main).sink { [weak self] in
-      self?.registerHotkey(for: .lastSpace, combination: $0)
-    }.store(in: &cancellables)
-
-    hotkeyStore.$enabledStates.receive(on: RunLoop.main).sink { [weak self] _ in
-      guard let self = self else { return }
-      for identifier in HotkeyIdentifier.allCases {
-        self.registerHotkey(
-          for: identifier, combination: self.hotkeyStore.combination(for: identifier))
-      }
-    }.store(in: &cancellables)
+    reregisterAllHotkeys()
+    // Published properties notify before assignment. Read the completed batch once.
+    hotkeyStore.objectWillChange.debounce(for: .zero, scheduler: RunLoop.main)
+      .sink { [weak self] in self?.reregisterAllHotkeys() }
+      .store(in: &cancellables)
   }
 
   func setMenuBarIconVisible(_ visible: Bool) {
@@ -260,80 +215,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   func reregisterAllHotkeys() {
-    for identifier in HotkeyIdentifier.allCases {
-      let combination = hotkeyStore.combination(for: identifier)
-      menuBarController.applyHotkey(combination, to: identifier)
-      registerHotkey(for: identifier, combination: combination)
-    }
-  }
-
-  private func registerHotkey(for identifier: HotkeyIdentifier, combination: HotkeyCombination) {
-    menuBarController.applyHotkey(combination, to: identifier)
-
-    guard hotkeyStore.isEnabled(identifier) else {
-      HotKeyManager.shared.unregister(identifier: identifier)
-      return
-    }
-
-    HotKeyManager.shared.register(identifier: identifier, combination: combination) { [weak self] in
+    menuBarController.updateShortcuts()
+    HotKeyManager.shared.registerAll(from: hotkeyStore) { [weak self] identifier in
       guard let self else { return }
       switch identifier {
       case .left:
         self.performSpaceSwitch(ISSDirectionLeft)
       case .right:
         self.performSpaceSwitch(ISSDirectionRight)
-      case .space1:
-        self.performSpaceSwitchToIndex(0)
-      case .space2:
-        self.performSpaceSwitchToIndex(1)
-      case .space3:
-        self.performSpaceSwitchToIndex(2)
-      case .space4:
-        self.performSpaceSwitchToIndex(3)
-      case .space5:
-        self.performSpaceSwitchToIndex(4)
-      case .space6:
-        self.performSpaceSwitchToIndex(5)
-      case .space7:
-        self.performSpaceSwitchToIndex(6)
-      case .space8:
-        self.performSpaceSwitchToIndex(7)
-      case .space9:
-        self.performSpaceSwitchToIndex(8)
-      case .space10:
-        self.performSpaceSwitchToIndex(9)
-      case .space11:
-        self.performSpaceSwitchToIndex(10)
-      case .space12:
-        self.performSpaceSwitchToIndex(11)
-      case .space13:
-        self.performSpaceSwitchToIndex(12)
-      case .space14:
-        self.performSpaceSwitchToIndex(13)
-      case .space15:
-        self.performSpaceSwitchToIndex(14)
-      case .space16:
-        self.performSpaceSwitchToIndex(15)
       case .lastSpace:
         self.performSpaceLastSpace()
+      case .hideOthersInCurrentSpace:
+        self.performHideOthersInCurrentSpace()
+      default:
+        if let index = identifier.spaceIndex {
+          self.performSpaceSwitchToIndex(UInt32(index))
+        } else if let number = identifier.moveToSpaceNumber {
+          self.performMoveWindowToIndex(UInt32(number - 1))
+        }
       }
     }
   }
 
   private func performSpaceSwitch(_ direction: ISSDirection) {
-    if !iss_switch(direction) {
-      NSSound.beep()
-      return
-    }
-    refreshSpaceInfo()
+    clearPendingAppSwitch()
+    if !iss_switch(direction) { NSSound.beep() }
   }
 
   private func performSpaceSwitchToIndex(_ index: UInt32) {
-    if !iss_switch_to_index(index) {
-      NSSound.beep()
-      return
-    }
-    refreshSpaceInfo()
+    clearPendingAppSwitch()
+    if !iss_switch_to_index(index) { NSSound.beep() }
   }
 
   private func performSpaceLastSpace() {
@@ -343,6 +254,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     performSpaceSwitchToIndex(lastSpaceIndex)
+  }
+
+  private func performMoveWindowToIndex(_ index: UInt32) {
+    clearPendingAppSwitch()
+    suppressAppActivationUntil = .distantPast
+    let followWindow = UserDefaults.standard.object(forKey: "followMovedWindow") as? Bool ?? true
+    if !iss_move_focused_window_to_index(index, followWindow) {
+      NSSound.beep()
+      return
+    }
+    refreshSpaceInfo()
+  }
+
+  private func performHideOthersInCurrentSpace() {
+    guard let frontmost = NSWorkspace.shared.frontmostApplication else { return }
+    _ = iss_hide_others_in_current_space(
+      frontmost.processIdentifier,
+      { pid in
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return false }
+        return app.activationPolicy == .regular
+      },
+      { pid in
+        if let app = NSRunningApplication(processIdentifier: pid), !app.isHidden {
+          app.hide()
+        }
+      }
+    )
+  }
+
+  private func clearPendingAppSwitch() {
+    pendingSwitchApp = nil
+    pendingSwitchPreviousPid = 0
+    pendingSwitchTargetIndex = nil
+    pendingSwitchDeadline = .distantPast
+    pendingSwitchGeneration &+= 1
+  }
+
+  private func guardTransition(for duration: TimeInterval) {
+    let now = Date()
+    if now >= suppressAppActivationUntil { activationGuardStart = now }
+    suppressAppActivationUntil = max(suppressAppActivationUntil, now.addingTimeInterval(duration))
+  }
+
+  private func isTransitionActivation(at now: Date) -> Bool {
+    guard now < suppressAppActivationUntil else { return false }
+    // Ignore Dock focus changes, but respect fresh input such as Cmd+Tab.
+    let elapsed = now.timeIntervalSince(activationGuardStart)
+    let state = CGEventSourceStateID.combinedSessionState
+    if CGEventSource.secondsSinceLastEventType(state, eventType: .keyDown) < elapsed ||
+       CGEventSource.secondsSinceLastEventType(state, eventType: .leftMouseDown) < elapsed {
+      suppressAppActivationUntil = .distantPast
+      return false
+    }
+    return true
+  }
+
+  private func handleExternalSwitchCallback() {
+    if pendingSwitchApp == nil && !iss_window_focus_pending() {
+      activationGuardStart = Date()
+      guardTransition(for: 0.6)
+    }
+    refreshSpaceInfo()
+  }
+
+  private func reinforcePendingAppFocus(_ app: NSRunningApplication, generation: UInt64, delay: TimeInterval) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+      guard let self,
+            self.pendingSwitchGeneration == generation,
+            !app.isTerminated else { return }
+      if NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
+        app.activate(options: [])
+      }
+    }
   }
 
   private func refreshSpaceInfo() {
@@ -370,6 +354,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let self else { return }
         self.refreshSpaceInfo()
         iss_reset_predictions()
+        if iss_window_focus_pending() {
+          iss_try_pending_focus()
+        } else {
+          self.guardTransition(for: 0.35)
+        }
+        if let pendingApp = self.pendingSwitchApp,
+           Date() < self.pendingSwitchDeadline,
+           let targetIndex = self.pendingSwitchTargetIndex,
+           self.currentSpaceIndex == targetIndex {
+          let gen = self.pendingSwitchGeneration
+          let postLandingDeadline = Date().addingTimeInterval(0.25)
+          if postLandingDeadline < self.pendingSwitchDeadline {
+            self.pendingSwitchDeadline = postLandingDeadline
+          }
+          if NSWorkspace.shared.frontmostApplication?.processIdentifier != pendingApp.processIdentifier {
+            pendingApp.activate(options: [])
+          }
+          self.reinforcePendingAppFocus(pendingApp, generation: gen, delay: 0.06)
+        }
         self.menuBarController.scheduleRefresh(after: 0.2)
       }
     }
@@ -384,13 +387,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   private func observeAppActivation() {
     stopObservingAppActivation()
+    lastRegularAppPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
     appActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
       forName: NSWorkspace.didActivateApplicationNotification,
       object: nil,
       queue: .main
-    ) { [weak self] _ in
+    ) { [weak self] notification in
+      let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
       Task { @MainActor [weak self] in
-        self?.menuBarController.scheduleRefresh(after: 0.1)
+        guard let self else { return }
+        defer { self.menuBarController.scheduleRefresh(after: 0.1) }
+
+        guard let app,
+              app.activationPolicy == .regular,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+          return
+        }
+
+        let now = Date()
+        let previousPid = self.lastRegularAppPid
+
+        if let pendingApp = self.pendingSwitchApp, now < self.pendingSwitchDeadline {
+          if app.processIdentifier == pendingApp.processIdentifier {
+            self.lastRegularAppPid = app.processIdentifier
+            return
+          }
+          // macOS Dock swipes often briefly reactivate Finder or the app from the previous space
+          // during/right after the transition; ignore that pullback and keep the target app focused.
+          if app.processIdentifier == self.pendingSwitchPreviousPid ||
+             app.bundleIdentifier == "com.apple.finder" {
+            pendingApp.activate(options: [])
+            return
+          }
+          // User explicitly switched to a different third app; cancel the pending guard and proceed.
+          self.clearPendingAppSwitch()
+        } else if self.pendingSwitchApp != nil {
+          self.clearPendingAppSwitch()
+        }
+
+        self.lastRegularAppPid = app.processIdentifier
+
+        guard !iss_window_focus_pending(),
+              !self.isTransitionActivation(at: now),
+              UserDefaults.standard.object(forKey: "switchSpaceOnAppActivation") as? Bool ?? true else {
+          return
+        }
+
+        var targetIndex: UInt32 = 0
+        if iss_find_space_index_for_pid(app.processIdentifier, &targetIndex) {
+          self.pendingSwitchApp = app
+          self.pendingSwitchPreviousPid = previousPid
+          self.pendingSwitchTargetIndex = targetIndex
+          self.pendingSwitchDeadline = now.addingTimeInterval(0.7)
+          self.pendingSwitchGeneration &+= 1
+          let gen = self.pendingSwitchGeneration
+          guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+                iss_switch_to_index(targetIndex) else {
+            self.clearPendingAppSwitch()
+            return
+          }
+          self.reinforcePendingAppFocus(app, generation: gen, delay: 0.12)
+        }
       }
     }
   }
@@ -420,9 +477,7 @@ extension AppDelegate: MenuBarControllerDelegate {
   func menuBarController(
     _ controller: MenuBarController, didRequestSwitchToSpaceAtIndex index: UInt32
   ) {
-    if !iss_switch_to_index(index) {
-      NSSound.beep()
-    }
+    performSpaceSwitchToIndex(index)
     controller.scheduleRefresh(after: 0.25)
   }
 
