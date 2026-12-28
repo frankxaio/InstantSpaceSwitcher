@@ -119,24 +119,23 @@ void iss_set_overlay_detection_enabled(bool enabled);
  */
 void iss_set_gesture_speed(double speed);
 
-/**
- * @brief Finds the zero-based space index on the active display containing a
- *        window belonging to the given PID.
- * @param pid The process ID of the activated application.
- * @param outIndex Output pointer receiving the zero-based space index.
- * @return true if the app has a window on a different space on the current
- *         display and outIndex was populated; false if the app already has a
- *         window on the current space or no window was found.
- */
-bool iss_find_space_index_for_pid(pid_t pid, unsigned int *outIndex);
+/** Collect window IDs without touching main-thread Space state. */
+CFArrayRef iss_copy_app_windows(pid_t pid, bool visibleOnly) CF_RETURNS_RETAINED;
+
+/** On the main thread, find another Space for the windows. Passing NULL for
+ * outIndex instead tests whether any window is already on the current Space. */
+bool iss_find_space_index_for_windows(CFArrayRef windows, unsigned int *outIndex);
+
+/** Capture the focused window before the Dock starts changing focus. */
+uint32_t iss_focused_window_id(void);
 
 /**
- * @brief Moves the currently focused window to the specified zero-based space index.
+ * @brief Moves the captured window to the specified zero-based space index.
  * @param targetIndex Zero-based index of the destination space.
  * @param followWindow If true, also switch to the destination space and focus the window.
  * @return true if the window was moved (or was already on the target space).
  */
-bool iss_move_focused_window_to_index(unsigned int targetIndex, bool followWindow);
+bool iss_move_window_to_index(uint32_t windowID, unsigned int targetIndex, bool followWindow);
 
 /** Pending focus expires on new input or timeout. Call on the main run loop. */
 bool iss_window_focus_pending(void);

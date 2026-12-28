@@ -34,6 +34,7 @@ static bool carryHeldWindowEnabled = true;
 
 // Active press/drag state
 static bool candidateValid = false;
+static bool needsWindowLookup = false;
 static uint32_t candidateWindow = 0;
 static uint32_t movedWindowPendingFocus = 0;
 static CGRect candidateDownFrame = {{0, 0}, {0, 0}};
@@ -95,6 +96,7 @@ static void reset_drag_state(void) {
     cancel_top_edge_timer();
     topEdgeTriggeredThisDrag = false;
     candidateValid = false;
+    needsWindowLookup = false;
     candidateWindow = 0;
     movedWindowPendingFocus = 0;
     isDraggingWindow = false;
@@ -168,6 +170,17 @@ static uint32_t topmost_window_at_point(CGPoint point, CGRect *outBounds) {
     }
     CFRelease(windowList);
     return result;
+}
+
+// A normal click needs no WindowServer query. Resolve the pressed window
+// once on the first drag event or a shortcut while the button is held.
+static bool resolve_candidate(void) {
+    if (needsWindowLookup) {
+        needsWindowLookup = false;
+        candidateWindow = topmost_window_at_point(candidateDownCursor, &candidateDownFrame);
+        candidateValid = candidateWindow != 0;
+    }
+    return candidateValid;
 }
 
 static bool has_adjacent_display(CGDirectDisplayID currentDisplay, CGPoint probePoint) {
@@ -438,17 +451,11 @@ static CGEventRef mouseTapCallback(CGEventTapProxy proxy, CGEventType type,
         if (!edgeDragEnabled && !topEdgeDragEnabled && !carryHeldWindowEnabled) {
             return event;
         }
-        CGPoint loc = CGEventGetLocation(event);
-        CGRect bounds = CGRectZero;
-        uint32_t wid = topmost_window_at_point(loc, &bounds);
-        if (wid != 0) {
-            candidateValid = true;
-            candidateWindow = wid;
-            candidateDownFrame = bounds;
-            candidateDownCursor = loc;
-        }
+        candidateDownCursor = CGEventGetLocation(event);
+        needsWindowLookup = true;
     } else if (type == kCGEventLeftMouseDragged) {
-        if (!candidateValid) return event;
+        if ((!edgeDragEnabled && !topEdgeDragEnabled && !carryHeldWindowEnabled) ||
+            topEdgeTriggeredThisDrag || !resolve_candidate()) return event;
         CGPoint loc = CGEventGetLocation(event);
         if (!confirm_window_is_dragging(loc)) {
             return event;
@@ -557,7 +564,7 @@ void iss_drag_mark_window_moved(uint32_t windowID) {
 }
 
 uint32_t iss_drag_get_carried_window(void) {
-    if (!carryHeldWindowEnabled || !candidateValid || candidateWindow == 0) {
+    if (!carryHeldWindowEnabled || !resolve_candidate()) {
         return 0;
     }
     if (!CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft)) {

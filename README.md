@@ -1,6 +1,6 @@
 # InstantSpaceSwitcher
 
-Native instant workspace switching on macOS. No more waiting for animations.
+This build requires macOS 27.0 or later on Apple silicon. Both the app and the bundled CLI target arm64.
 
 https://github.com/user-attachments/assets/037422c9-3fb7-41cd-8da7-58d28c4c8eff
 
@@ -14,6 +14,8 @@ A simple CLI is provided (`InstantSpaceSwitcher.app/Contents/MacOS/ISSCli --help
 
 
 ## Installation
+
+The Homebrew cask and release links below refer to upstream builds. To use this macOS 27 version, build from this checkout.
 
 ### Homebrew
 
@@ -31,8 +33,6 @@ Pre-built binaries are available through Github Releases [here](https://github.c
 ### Build from source
 
 ```sh
-git clone https://github.com/jurplel/InstantSpaceSwitcher
-cd InstantSpaceSwitcher
 ./dist/build.sh
 open ./build/InstantSpaceSwitcher.app
 ```

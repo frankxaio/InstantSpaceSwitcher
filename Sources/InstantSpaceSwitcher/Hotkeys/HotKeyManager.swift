@@ -22,13 +22,14 @@ class HotKeyManager {
     }
   }
 
-  // Only consecutive, unhandled absolute destinations supersede each other.
-  // Relative switches and actions on a window must keep their original order.
+  // Coalesce only consecutive destinations of the same kind.
   struct PendingActions {
     private(set) var actions: [HotkeyIdentifier] = []
 
     mutating func append(_ action: HotkeyIdentifier) {
-      if action.spaceIndex != nil, actions.last?.spaceIndex != nil {
+      if let previous = actions.last,
+         (action.spaceIndex != nil && previous.spaceIndex != nil) ||
+         (action.moveToSpaceNumber != nil && previous.moveToSpaceNumber != nil) {
         actions.removeLast()
       }
       actions.append(action)
@@ -129,7 +130,8 @@ class HotKeyManager {
     let keyCode = UInt32(event.getIntegerValueField(.keyboardEventKeycode))
     let shortcut = Shortcut(keyCode: keyCode, flags: event.flags.rawValue)
     guard let action = shortcuts[shortcut] else { return false }
-    if action.spaceIndex != nil && event.getIntegerValueField(.keyboardEventAutorepeat) != 0 {
+    if (action.spaceIndex != nil || action.moveToSpaceNumber != nil) &&
+       event.getIntegerValueField(.keyboardEventAutorepeat) != 0 {
       return true
     }
 

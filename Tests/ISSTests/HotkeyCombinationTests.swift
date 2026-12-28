@@ -181,7 +181,7 @@ extension HotkeyCombinationTests {
     func testOnlyAdjacentNumberedSwitchesCoalesce() {
         var queue = HotKeyManager.PendingActions()
         let inputs: [HotkeyIdentifier] = [
-            .space1, .space9, .space4, .left, .left, .space12, .moveToSpace4,
+            .space1, .space9, .space4, .left, .left, .space12, .moveToSpace1, .moveToSpace3, .moveToSpace4,
             .space3, .lastSpace, .hideOthersInCurrentSpace, .space2, .space16
         ]
         for action in inputs { queue.append(action) }

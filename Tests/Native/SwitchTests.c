@@ -5,13 +5,34 @@
 #include "window_drag.h"
 
 static unsigned int posts, carryChecks;
-static void count_post(CGEventTapLocation tap, CGEventRef event) { posts++; }
+static void count_post(CGEventTapLocation tap, CGEventRef event);
 static uint32_t no_carry(void) { carryChecks++; return 0; }
 
 // Exercise the internal switching logic without posting events or moving windows.
 #define CGEventPost count_post
 #define iss_drag_get_carried_window no_carry
 #include "ISS.c"
+
+static void count_post(CGEventTapLocation tap, CGEventRef event) {
+    assert(tap == kCGSessionEventTap);
+    int64_t type = CGEventGetIntegerValueField(event, kCGSEventTypeField);
+    if (posts % 2 == 0) {
+        assert(type == kCGSEventDockControl);
+        int64_t phase = CGEventGetIntegerValueField(event, kCGEventGesturePhase);
+        assert(phase == (1 << ((posts / 2) % 3)));
+        double progress = CGEventGetDoubleValueField(event, kCGEventGestureSwipeProgress);
+        double velocity = CGEventGetDoubleValueField(event, kCGEventGestureSwipeVelocityX);
+        assert(progress != 0);
+        if (phase == kCGSGesturePhaseEnded) {
+            assert(velocity * progress > 0);
+        } else {
+            assert(velocity == 0);
+        }
+    } else {
+        assert(type == kCGSEventGesture);
+    }
+    posts++;
+}
 
 int main(void) {
     ISSSpaceInfo display = {.spaceCount = 9, .currentIndex = 0, .displayID = "test"};
@@ -23,7 +44,7 @@ int main(void) {
     assert(posts == 0 && carryChecks == 0);
 
     assert(switch_to_target(&display, 0, 8, true));
-    unsigned int eventsPerStep = iss_requires_event_augmentation() ? 6 : 3;
+    const unsigned int eventsPerStep = 6;
     assert(posts == eventsPerStep * 8 && carryChecks == 1);
     assert(effective_index(&display) == 8);
     assert(!iss_can_move(display, ISSDirectionRight));

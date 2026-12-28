@@ -8,6 +8,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   private let menuBarController = MenuBarController()
   private let hotkeyStore = HotkeyStore.shared
   private lazy var preferencesWindowController = PreferencesWindowController()
+  private var moveSession: WindowMoveSession?
+  private var moveTask: Task<Void, Never>?
+  private var moveStartedAt: TimeInterval = 0
   private var currentSpaceIndex: UInt32?
   private var lastSpaceIndex: UInt32?
   private var cancellables = Set<AnyCancellable>()
@@ -88,6 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applicationWillTerminate(_ notification: Notification) {
+    cancelWindowMove()
     iss_destroy()
     stopObservingSpaceChanges()
     stopObservingAppActivation()
@@ -238,11 +242,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   private func performSpaceSwitch(_ direction: ISSDirection) {
+    cancelWindowMove()
     clearPendingAppSwitch()
     if !iss_switch(direction) { NSSound.beep() }
   }
 
   private func performSpaceSwitchToIndex(_ index: UInt32) {
+    cancelWindowMove()
     clearPendingAppSwitch()
     if !iss_switch_to_index(index) { NSSound.beep() }
   }
@@ -256,18 +262,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     performSpaceSwitchToIndex(lastSpaceIndex)
   }
 
+  private func cancelWindowMove() {
+    moveTask?.cancel()
+    moveTask = nil
+    moveSession = nil
+  }
+
   private func performMoveWindowToIndex(_ index: UInt32) {
     clearPendingAppSwitch()
-    suppressAppActivationUntil = .distantPast
-    let followWindow = UserDefaults.standard.object(forKey: "followMovedWindow") as? Bool ?? true
-    if !iss_move_focused_window_to_index(index, followWindow) {
-      NSSound.beep()
+    let now = ProcessInfo.processInfo.systemUptime
+    if moveSession != nil && !clickedSinceMove(now) {
+      moveSession?.request(index, now: now)
       return
     }
-    refreshSpaceInfo()
+    cancelWindowMove()
+    var info = ISSSpaceInfo()
+    guard iss_get_space_info(&info), index < info.spaceCount else { NSSound.beep(); return }
+    let windowID = iss_focused_window_id()
+    guard windowID != 0 else { NSSound.beep(); return }
+
+    let follow = UserDefaults.standard.object(forKey: "followMovedWindow") as? Bool ?? true
+    moveStartedAt = now
+    moveSession = WindowMoveSession(windowID: windowID, displayID: displayID(&info),
+                                    follow: follow, target: index, now: now)
+    moveTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 80_000_000)
+      while !Task.isCancelled, let self, self.moveSession != nil {
+        self.advanceWindowMove()
+        if self.moveSession == nil { break }
+        try? await Task.sleep(nanoseconds: 40_000_000)
+      }
+    }
+  }
+
+  private func displayID(_ info: inout ISSSpaceInfo) -> String {
+    withUnsafeBytes(of: &info.displayID) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+  }
+
+  private func clickedSinceMove(_ now: TimeInterval) -> Bool {
+    CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown)
+      < now - moveStartedAt
+  }
+
+  private func advanceWindowMove() {
+    let now = ProcessInfo.processInfo.systemUptime
+    var info = ISSSpaceInfo()
+    guard let session = moveSession, !clickedSinceMove(now), iss_get_space_info(&info),
+          displayID(&info) == session.displayID else {
+      cancelWindowMove()
+      return
+    }
+    switch moveSession?.advance(current: info.currentIndex, now: now) {
+    case .move(let window, let index):
+      guard index < info.spaceCount, iss_move_window_to_index(window, index, session.follow) else {
+        cancelWindowMove()
+        NSSound.beep()
+        return
+      }
+    case .finish, nil:
+      cancelWindowMove()
+    case .wait:
+      break
+    }
   }
 
   private func performHideOthersInCurrentSpace() {
+    cancelWindowMove()
     guard let frontmost = NSWorkspace.shared.frontmostApplication else { return }
     _ = iss_hide_others_in_current_space(
       frontmost.processIdentifier,
@@ -385,6 +445,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
+  // Only the expensive all-windows snapshot runs off the main actor. Resolve
+  // against live Space state after returning, in case the user moved meanwhile.
+  private nonisolated static func allWindows(for pid: pid_t) async -> CFArray? {
+    iss_copy_app_windows(pid, false)
+  }
+
   private func observeAppActivation() {
     stopObservingAppActivation()
     lastRegularAppPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
@@ -427,22 +493,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         self.lastRegularAppPid = app.processIdentifier
 
-        guard !iss_window_focus_pending(),
+        guard self.moveSession == nil, !iss_window_focus_pending(),
               !self.isTransitionActivation(at: now),
               UserDefaults.standard.object(forKey: "switchSpaceOnAppActivation") as? Bool ?? true else {
           return
         }
 
+        self.pendingSwitchGeneration &+= 1
+        let lookup = self.pendingSwitchGeneration
+        let pid = app.processIdentifier
+        if let visible = iss_copy_app_windows(pid, true),
+           iss_find_space_index_for_windows(visible, nil) { return }
+
+        guard let windows = await Self.allWindows(for: pid),
+              lookup == self.pendingSwitchGeneration, !app.isTerminated,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              !self.isTransitionActivation(at: Date()), !iss_window_focus_pending(),
+              UserDefaults.standard.object(forKey: "switchSpaceOnAppActivation") as? Bool ?? true
+        else { return }
         var targetIndex: UInt32 = 0
-        if iss_find_space_index_for_pid(app.processIdentifier, &targetIndex) {
+        if iss_find_space_index_for_windows(windows, &targetIndex) {
           self.pendingSwitchApp = app
           self.pendingSwitchPreviousPid = previousPid
           self.pendingSwitchTargetIndex = targetIndex
-          self.pendingSwitchDeadline = now.addingTimeInterval(0.7)
+          self.pendingSwitchDeadline = Date().addingTimeInterval(0.7)
           self.pendingSwitchGeneration &+= 1
           let gen = self.pendingSwitchGeneration
-          guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
-                iss_switch_to_index(targetIndex) else {
+          guard iss_switch_to_index(targetIndex) else {
             self.clearPendingAppSwitch()
             return
           }

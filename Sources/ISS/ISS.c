@@ -147,7 +147,6 @@ static bool iss_should_block_switch(const ISSSpaceInfo *info, ISSDirection direc
 static bool move_window_to_space_index(uint32_t windowID, unsigned int targetIndex);
 static void schedule_focus_window(uint32_t windowID, unsigned int targetIndex);
 static void cancel_pending_focus(void);
-static bool iss_switch_to_index_internal(unsigned int targetIndex, bool allowCarry);
 static void handle_edge_drag_switch(uint32_t windowID, ISSDirection direction);
 static void handle_drag_release_focus(uint32_t windowID);
 
@@ -239,15 +238,11 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
             }
             swipeTracking = false;
             swipeFired = false;
-            if (iss_requires_event_augmentation()) {
-                // On macOS 27 the Dock needs the real ended event to close its gesture
-                // state; zero the motion so it doesn't switch a second time
-                CGEventSetDoubleValueField(event, kCGEventGestureSwipeProgress, 0.0);
-                CGEventSetDoubleValueField(event, kCGEventGestureSwipeVelocityX, 0.0);
-                CGEventSetDoubleValueField(event, kCGEventGestureSwipeVelocityY, 0.0);
-                return event;
-            }
-            return NULL;
+            // End the real gesture without switching a second time.
+            CGEventSetDoubleValueField(event, kCGEventGestureSwipeProgress, 0.0);
+            CGEventSetDoubleValueField(event, kCGEventGestureSwipeVelocityX, 0.0);
+            CGEventSetDoubleValueField(event, kCGEventGestureSwipeVelocityY, 0.0);
+            return event;
         }
 
         case kCGSGesturePhaseCancelled:
@@ -473,27 +468,15 @@ bool iss_can_move(ISSSpaceInfo info, ISSDirection direction) {
     return !iss_should_block_switch(&info, direction);
 }
 
-/** @brief Minimal signed swipe progress for every gesture phase.
- *
- * A small nonzero value minimizes visible travel while retaining direction;
- * velocity still commits the gesture.
- */
-double iss_swipe_progress_for_phase(CGSGesturePhase phase, ISSDirection direction) {
-    (void)phase;
-    const bool isRight = (direction == ISSDirectionRight);
-    const double magnitude = 0.000016;
-    return isRight ? magnitude : -magnitude;
-}
-
 // The fling on the ended phase is what commits the switch on macOS 27. The payload
 // field is 16.16 fixed point (max ~32767). The "Instant" setting (>= 2000) keeps the
 // original 9999 fling; slower settings pass their velocity through so the Dock
 // animates the slide at that speed.
-static const double kModernFlingVelocity = 9999.0;
+static const double kInstantFlingVelocity = 9999.0;
 static const double kInstantSpeedThreshold = 2000.0;
 
-static double iss_modern_fling_velocity(double velocity) {
-    return velocity >= kInstantSpeedThreshold ? kModernFlingVelocity : velocity;
+static double iss_fling_velocity(double velocity) {
+    return velocity >= kInstantSpeedThreshold ? kInstantFlingVelocity : velocity;
 }
 
 // Cached natural scrolling preference; -1 means re-read it
@@ -514,20 +497,22 @@ static void natural_scrolling_changed(CFNotificationCenterRef center, void *obse
 
 // On macOS 27 right is negative, and the Dock reads the posted sign through the
 // natural scrolling preference, so it flips again with natural scrolling off.
-static double iss_modern_swipe_sign(ISSDirection direction) {
+double iss_swipe_progress(ISSDirection direction, bool natural) {
+    const double progress = direction == ISSDirectionRight ? -0.000016 : 0.000016;
+    return natural ? progress : -progress;
+}
+
+static bool uses_natural_scrolling(void) {
     if (naturalScrolling < 0) {
         Boolean valid = false;
         Boolean natural = CFPreferencesGetAppBooleanValue(CFSTR("com.apple.swipescrolldirection"),
                                                           kCFPreferencesAnyApplication, &valid);
         naturalScrolling = (!valid || natural) ? 1 : 0;
     }
-    const double sign = (direction == ISSDirectionRight) ? -1.0 : 1.0;
-    return naturalScrolling ? sign : -sign;
+    return naturalScrolling != 0;
 }
 
-static bool iss_post_modern_dock_swipe(CGSGesturePhase phase, ISSDirection direction, double velocity) {
-    const double sign = iss_modern_swipe_sign(direction);
-
+static bool iss_post_dock_swipe(CGSGesturePhase phase, double progress, double velocity) {
     CGEventRef ev = CGEventCreate(NULL);
     if (!ev) {
         return false;
@@ -538,7 +523,7 @@ static bool iss_post_modern_dock_swipe(CGSGesturePhase phase, ISSDirection direc
     CGEventSetIntegerValueField(ev, kCGEventGestureSwipeMotion, kCGGestureMotionHorizontal);
     // Near-zero progress (the smallest non-zero 16.16 value) leaves nothing to animate.
     // Full progress switches too, but the previous space flashes before it lands.
-    CGEventSetDoubleValueField(ev, kCGEventGestureSwipeProgress, sign * 0.000016);
+    CGEventSetDoubleValueField(ev, kCGEventGestureSwipeProgress, progress);
     // Fields a real trackpad swipe carries (from FasterSwiper's traces).
     CGEventSetIntegerValueField(ev, kCGEventGesturePhaseAlias, phase);
     CGEventSetDoubleValueField(ev, kCGEventGestureZoomDeltaY, 3.0);
@@ -546,7 +531,7 @@ static bool iss_post_modern_dock_swipe(CGSGesturePhase phase, ISSDirection direc
     CGEventSetDoubleValueField(ev, kCGEventGestureSwipePositionX, 0.1);
     // Match FasterSwiper: only the Ended event carries velocity.
     if (phase == kCGSGesturePhaseEnded) {
-        CGEventSetDoubleValueField(ev, kCGEventGestureSwipeVelocityX, sign * iss_modern_fling_velocity(velocity));
+        CGEventSetDoubleValueField(ev, kCGEventGestureSwipeVelocityX, velocity);
     }
 
     CGEventRef augmented = iss_augment_dock_swipe_event(ev);
@@ -573,40 +558,15 @@ static bool iss_post_modern_dock_swipe(CGSGesturePhase phase, ISSDirection direc
     return true;
 }
 
-static bool iss_post_dock_swipe(CGSGesturePhase phase, ISSDirection direction, double velocity) {
-    if (iss_requires_event_augmentation()) {
-        return iss_post_modern_dock_swipe(phase, direction, velocity);
-    }
-
-    const bool isRight = (direction == ISSDirectionRight);
-    const double progress = iss_swipe_progress_for_phase(phase, direction);
-
-    // Velocity of gesture based on speed setting
-    const double vel = isRight ? velocity : -velocity;
-
-    CGEventRef ev = CGEventCreate(NULL);
-    if (!ev) {
-        return false;
-    }
-    CGEventSetIntegerValueField(ev, kCGSEventTypeField, kCGSEventDockControl);
-    CGEventSetIntegerValueField(ev, kCGEventGestureHIDType, kIOHIDEventTypeDockSwipe);
-    CGEventSetIntegerValueField(ev, kCGEventGesturePhase, phase);
-    CGEventSetDoubleValueField(ev, kCGEventGestureSwipeProgress, progress);
-    CGEventSetIntegerValueField(ev, kCGEventGestureSwipeMotion, kCGGestureMotionHorizontal);
-    CGEventSetDoubleValueField(ev, kCGEventGestureSwipeVelocityX, vel);
-    CGEventSetDoubleValueField(ev, kCGEventGestureSwipeVelocityY, vel);
-    CGEventPost(kCGSessionEventTap, ev);
-    CFRelease(ev);
-    return true;
-}
-
 static bool iss_perform_switch_gesture(ISSDirection direction, double velocity) {
     // Send three gesture events--began, changed, and ended
     // If we only send two then mission control doesn't work.
     lastGestureTime = now_ns();
-    return iss_post_dock_swipe(kCGSGesturePhaseBegan,   direction, velocity)
-        && iss_post_dock_swipe(kCGSGesturePhaseChanged, direction, velocity)
-        && iss_post_dock_swipe(kCGSGesturePhaseEnded,   direction, velocity);
+    double progress = iss_swipe_progress(direction, uses_natural_scrolling());
+    double fling = iss_fling_velocity(velocity);
+    return iss_post_dock_swipe(kCGSGesturePhaseBegan, progress, 0)
+        && iss_post_dock_swipe(kCGSGesturePhaseChanged, progress, 0)
+        && iss_post_dock_swipe(kCGSGesturePhaseEnded, progress, progress > 0 ? fling : -fling);
 }
 
 /** @brief Walks a CGWindowListCopyWindowInfo result
@@ -820,14 +780,10 @@ bool iss_switch(ISSDirection direction) {
     return switch_to_target(&info, current, target, true);
 }
 
-static bool iss_switch_to_index_internal(unsigned int targetIndex, bool allowCarry) {
+bool iss_switch_to_index(unsigned int targetIndex) {
     ISSSpaceInfo info;
     if (!iss_get_space_info(&info)) return false;
-    return switch_to_target(&info, effective_index(&info), targetIndex, allowCarry);
-}
-
-bool iss_switch_to_index(unsigned int targetIndex) {
-    return iss_switch_to_index_internal(targetIndex, true);
+    return switch_to_target(&info, effective_index(&info), targetIndex, true);
 }
 
 void iss_set_swipe_override(bool enabled) {
@@ -855,7 +811,9 @@ void iss_set_switch_callback(ISSSwitchCallback callback) {
     switchCallback = callback;
 }
 
-static CFArrayRef copy_app_spaces(CGSConnectionID connection, pid_t pid, CGWindowListOption scope) {
+CFArrayRef iss_copy_app_windows(pid_t pid, bool visibleOnly) {
+    if (pid <= 0) return NULL;
+    CGWindowListOption scope = visibleOnly ? kCGWindowListOptionOnScreenOnly : kCGWindowListOptionAll;
     CFArrayRef windowList = CGWindowListCopyWindowInfo(
         scope | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
     if (!windowList) {
@@ -910,10 +868,7 @@ static CFArrayRef copy_app_spaces(CGSConnectionID connection, pid_t pid, CGWindo
         return NULL;
     }
 
-    // 0x7 = all spaces (current + other user + fullscreen)
-    CFArrayRef winSpaces = CGSCopySpacesForWindows(connection, 0x7, windowIDs);
-    CFRelease(windowIDs);
-    return winSpaces;
+    return windowIDs;
 }
 
 static bool contains_space(CFArrayRef spaces, CGSSpaceID spaceID) {
@@ -929,8 +884,8 @@ static bool contains_space(CFArrayRef spaces, CGSSpaceID spaceID) {
     return false;
 }
 
-bool iss_find_space_index_for_pid(pid_t pid, unsigned int *outIndex) {
-    if (!outIndex || pid <= 0 || !cgs_symbols_available() || &CGSCopySpacesForWindows == NULL) {
+bool iss_find_space_index_for_windows(CFArrayRef windows, unsigned int *outIndex) {
+    if (!windows || !cgs_symbols_available() || &CGSCopySpacesForWindows == NULL) {
         return false;
     }
     CGSConnectionID connection = CGSMainConnectionID();
@@ -1023,14 +978,13 @@ bool iss_find_space_index_for_pid(pid_t pid, unsigned int *outIndex) {
             }
         }
 
-        // On-screen windows can belong to another display. Only skip the full
-        // scan when we confirm membership on this display's effective Space.
-        CFArrayRef visible = copy_app_spaces(connection, pid, kCGWindowListOptionOnScreenOnly);
-        bool onCurrent = contains_space(visible, currentSpaceID);
-        if (visible) CFRelease(visible);
-
-        CFArrayRef winSpaces = onCurrent ? NULL : copy_app_spaces(connection, pid, kCGWindowListOptionAll);
-        if (winSpaces && !contains_space(winSpaces, currentSpaceID)) {
+        // Visible windows may be on another display. Verify membership in
+        // this display's effective Space, even for the fast path.
+        CFArrayRef winSpaces = CGSCopySpacesForWindows(connection, 0x7, windows);
+        bool onCurrent = contains_space(winSpaces, currentSpaceID);
+        if (!outIndex) {
+            foundTarget = onCurrent;
+        } else if (winSpaces && !onCurrent) {
             CFIndex winSpaceCount = CFArrayGetCount(winSpaces);
             const void *spacesVal = CFDictionaryGetValue(targetDisplay, CFSTR("Spaces"));
             if (spacesVal && CFGetTypeID(spacesVal) == CFArrayGetTypeID()) {
@@ -1083,7 +1037,7 @@ static AXGetWindowFn resolve_ax_get_window(void) {
     return fn;
 }
 
-static uint32_t get_focused_window_id(void) {
+uint32_t iss_focused_window_id(void) {
     AXGetWindowFn getWindow = resolve_ax_get_window();
     uint32_t windowID = 0;
     pid_t focusedPid = 0;
@@ -1401,8 +1355,7 @@ static void handle_edge_drag_switch(uint32_t windowID, ISSDirection direction) {
     }
 }
 
-bool iss_move_focused_window_to_index(unsigned int targetIndex, bool followWindow) {
-    uint32_t windowID = get_focused_window_id();
+bool iss_move_window_to_index(uint32_t windowID, unsigned int targetIndex, bool followWindow) {
     if (windowID == 0) {
         return false;
     }
@@ -1413,7 +1366,11 @@ bool iss_move_focused_window_to_index(unsigned int targetIndex, bool followWindo
 
     cancel_pending_focus();
     if (followWindow) {
-        if (!iss_switch_to_index_internal(targetIndex, false)) return false;
+        // The caller waits for the previous landing. Re-read the live index:
+        // moving the front window can itself cause the Dock to change Spaces.
+        ISSSpaceInfo info;
+        if (!iss_get_space_info(&info) ||
+            !switch_to_target(&info, info.currentIndex, targetIndex, false)) return false;
         schedule_focus_window(windowID, targetIndex);
     }
 
@@ -1491,7 +1448,7 @@ bool iss_hide_others_in_current_space(pid_t frontmostPid,
     // Prefer the space containing the currently focused window (handles multi-monitor accurately),
     // falling back to the global active space.
     CGSSpaceID currentSpaceID = 0;
-    uint32_t focusedWinID = get_focused_window_id();
+    uint32_t focusedWinID = iss_focused_window_id();
     if (focusedWinID != 0) {
         CFNumberRef winNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &focusedWinID);
         CFArrayRef winArr = CFArrayCreate(NULL, (const void **)&winNum, 1, &kCFTypeArrayCallBacks);

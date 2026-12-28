@@ -4,9 +4,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach/mach_time.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
-#include <sys/sysctl.h>
 
 #pragma pack(push, 1)
 
@@ -66,7 +64,7 @@ static int32_t iss_double_to_fixed1616(double val) {
     return fixed;
 }
 
-static uint8_t *iss_generate_iohid_payload(CGEventRef event, size_t *out_length) {
+static size_t write_iohid_payload(CGEventRef event, uint8_t *payload) {
     int64_t phase = CGEventGetIntegerValueField(event, (CGEventField)132);
     int64_t motion = CGEventGetIntegerValueField(event, (CGEventField)123);
     double progress = CGEventGetDoubleValueField(event, (CGEventField)124);
@@ -83,10 +81,6 @@ static uint8_t *iss_generate_iohid_payload(CGEventRef event, size_t *out_length)
         payload_length += sizeof(IOHIDVelocityEventData);
     }
 
-    uint8_t *payload = (uint8_t *)malloc(payload_length);
-    if (!payload) {
-        return NULL;
-    }
     memset(payload, 0, payload_length);
 
     IOHIDSystemQueueElementHeader *header = (IOHIDSystemQueueElementHeader *)payload;
@@ -124,8 +118,7 @@ static uint8_t *iss_generate_iohid_payload(CGEventRef event, size_t *out_length)
         velocity->velocity_z = 0;
     }
 
-    *out_length = payload_length;
-    return payload;
+    return payload_length;
 }
 
 CGEventRef iss_augment_dock_swipe_event(CGEventRef event) {
@@ -147,76 +140,24 @@ CGEventRef iss_augment_dock_swipe_event(CGEventRef event) {
         return NULL;
     }
 
-    size_t payload_length = 0;
-    uint8_t *payload = iss_generate_iohid_payload(event, &payload_length);
-    if (!payload) {
-        CFRelease(data);
-        return NULL;
-    }
-
-    // Allocate buffer for original data + 4-byte Tag + payload
-    size_t new_length = (size_t)length + 4 + payload_length;
-    uint8_t *new_bytes = (uint8_t *)malloc(new_length);
-    if (!new_bytes) {
-        free(payload);
-        CFRelease(data);
-        return NULL;
-    }
-
-    // Copy original event data
-    memcpy(new_bytes, bytes, length);
-
-    // Append 4-byte Tag:
-    // Word 1: Size Words (payload_length in big-endian)
-    new_bytes[length] = (uint8_t)((payload_length >> 8) & 0xFF);
-    new_bytes[length + 1] = (uint8_t)(payload_length & 0xFF);
-    // Word 2: (Type << 14) | Field ID (4205 in big-endian)
-    new_bytes[length + 2] = (uint8_t)((4205 >> 8) & 0xFF);
-    new_bytes[length + 3] = (uint8_t)(4205 & 0xFF);
-
-    // Append Payload
-    memcpy(new_bytes + length + 4, payload, payload_length);
-
-    free(payload);
+    // Reserve room for the largest record and write directly into the final
+    // buffer. Only the ended phase normally needs the optional velocity data.
+    const CFIndex capacity = length + 4 + sizeof(IOHIDSystemQueueElementHeader)
+        + sizeof(IOHIDFluidTouchGestureData) + sizeof(IOHIDVelocityEventData);
+    CFMutableDataRef encoded = CFDataCreateMutableCopy(NULL, capacity, data);
     CFRelease(data);
+    if (!encoded) return NULL;
 
-    CFDataRef new_data = CFDataCreate(kCFAllocatorDefault, new_bytes, (CFIndex)new_length);
-    free(new_bytes);
-    if (!new_data) {
-        return NULL;
-    }
-
-    CGEventRef result = CGEventCreateFromData(kCFAllocatorDefault, new_data);
-    CFRelease(new_data);
+    CFDataSetLength(encoded, capacity);
+    uint8_t *tag = CFDataGetMutableBytePtr(encoded) + length;
+    size_t payloadLength = write_iohid_payload(event, tag + 4);
+    // Big-endian record length and field ID.
+    tag[0] = (uint8_t)(payloadLength >> 8);
+    tag[1] = (uint8_t)payloadLength;
+    tag[2] = (uint8_t)(4205 >> 8);
+    tag[3] = (uint8_t)4205;
+    CFDataSetLength(encoded, length + 4 + (CFIndex)payloadLength);
+    CGEventRef result = CGEventCreateFromData(NULL, encoded);
+    CFRelease(encoded);
     return result;
-}
-
-bool iss_requires_event_augmentation(void) {
-    static int cached_result = -1;
-    if (cached_result != -1) {
-        return cached_result;
-    }
-
-    const char *force_override = getenv("ISS_FORCE_EVENT_AUGMENTATION");
-    if (force_override) {
-        cached_result = (strcmp(force_override, "1") == 0) ? 1 : 0;
-        return cached_result;
-    }
-
-    char version[32] = {0};
-    size_t size = sizeof(version);
-    if (sysctlbyname("kern.osproductversion", version, &size, NULL, 0) != 0) {
-        cached_result = 0;
-        return false;
-    }
-
-    int major = 0, minor = 0, patch = 0;
-    int matched = sscanf(version, "%d.%d.%d", &major, &minor, &patch);
-    if (matched < 1) {
-        cached_result = 0;
-        return false;
-    }
-
-    cached_result = (major >= 27) ? 1 : 0;
-    return cached_result;
 }
