@@ -1,24 +1,26 @@
 import AppKit
 import ISS
 
+@MainActor
 final class OSDWindow {
   static let shared = OSDWindow()
   private var window: NSWindow?
   private var label: NSTextField?
   private var hideTimer: Timer?
+  private var showGeneration: UInt64 = 0
 
   private init() {}
 
   func show(message: String) {
-    guard UserDefaults.standard.bool(forKey: "showOSD") else { return }
-    // Mission Control OSD suppression requires overlay detection enabled
-    let overlayDetectionEnabled = UserDefaults.standard.bool(forKey: "overlayDetectionEnabled")
-    if overlayDetectionEnabled && iss_is_mission_control_active() && !UserDefaults.standard.bool(forKey: "showOSDInMissionControl") {
+    let settings = AppSettings.shared
+    guard settings.showOSD else { return }
+    if !settings.showOSDInMissionControl && settings.overlayDetectionEnabled && iss_is_mission_control_active() {
       return
     }
 
     hideTimer?.invalidate()
     hideTimer = nil
+    showGeneration &+= 1
 
     if window == nil {
       createWindow()
@@ -40,13 +42,18 @@ final class OSDWindow {
       window.setFrameOrigin(NSPoint(x: x, y: y))
     }
 
+    NSAnimationContext.runAnimationGroup { context in
+      context.duration = 0
+      window.animator().alphaValue = 1.0
+    }
     window.alphaValue = 1.0
     window.orderFrontRegardless()
 
-    let durationMs = UserDefaults.standard.object(forKey: "osdDurationMs") as? Int ?? 500
-    let duration = Double(durationMs) / 1000.0
+    let duration = Double(settings.osdDurationMs) / 1000.0
     hideTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
-      self?.hide()
+      Task { @MainActor [weak self] in
+        self?.hide()
+      }
     }
   }
 
@@ -99,9 +106,15 @@ final class OSDWindow {
   }
 
   private func hide() {
+    let generation = showGeneration
     NSAnimationContext.runAnimationGroup({ context in
       context.duration = 0.2
       window?.animator().alphaValue = 0.0
+    }, completionHandler: { [weak self] in
+      Task { @MainActor [weak self] in
+        guard let self, self.showGeneration == generation else { return }
+        self.window?.orderOut(nil)
+      }
     })
   }
 }

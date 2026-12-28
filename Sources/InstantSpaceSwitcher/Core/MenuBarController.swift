@@ -4,6 +4,7 @@ import ISS
 @MainActor
 final class MenuBarController: NSObject, NSMenuDelegate {
   private(set) var statusItem: NSStatusItem!
+  var isIconVisible: Bool { statusItem?.isVisible ?? false }
   private var leftMenuItem: NSMenuItem?
   private var rightMenuItem: NSMenuItem?
   private var spacesMenuItem: NSMenuItem?
@@ -201,7 +202,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
   }
 
   private func updateStatusItemAppearance() {
-    guard let button = statusItem.button else { return }
+    guard statusItem.isVisible, let button = statusItem.button else { return }
 
     button.font = nil
     button.title = ""
@@ -226,6 +227,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
   func setIconVisible(_ visible: Bool) {
     statusItem.isVisible = visible
+    if visible {
+      updateStatusItemAppearance()
+    }
   }
 }
 

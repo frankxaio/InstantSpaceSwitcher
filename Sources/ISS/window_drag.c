@@ -9,6 +9,8 @@
 
 static const double kDragConfirmMinMove = 3.0;
 static const double kDragFollowTolerance = 48.0;
+static const double kDragAbandonMinMove = 24.0;
+static const int kDragAbandonMaxMisses = 2;
 static const double kTitlebarBandHeight = 80.0;
 static const double kChromiumTitleBandHeight = 52.0;
 static const double kEdgeTriggerInset = 3.0;
@@ -41,6 +43,7 @@ static CGRect candidateDownFrame = {{0, 0}, {0, 0}};
 static CGPoint candidateDownCursor = {0, 0};
 static bool isDraggingWindow = false;
 static CFAbsoluteTime lastDragPollTime = 0;
+static int dragPollMisses = 0;
 
 // Edge dwell timer state
 static CFRunLoopTimerRef edgeTimer = NULL;
@@ -101,6 +104,20 @@ static void reset_drag_state(void) {
     movedWindowPendingFocus = 0;
     isDraggingWindow = false;
     lastDragPollTime = 0;
+    dragPollMisses = 0;
+}
+
+static bool any_drag_feature_enabled(void) {
+    return edgeDragEnabled || topEdgeDragEnabled || carryHeldWindowEnabled;
+}
+
+static void update_mouse_tap_enabled(void) {
+    if (!mouseTap) return;
+    bool enable = any_drag_feature_enabled();
+    CGEventTapEnable(mouseTap, enable);
+    if (!enable) {
+        reset_drag_state();
+    }
 }
 
 static bool get_window_bounds(uint32_t windowID, CGRect *outBounds) {
@@ -364,6 +381,12 @@ static bool confirm_window_is_dragging(CGPoint cursor) {
     double winDX = currentFrame.origin.x - candidateDownFrame.origin.x;
     double winDY = currentFrame.origin.y - candidateDownFrame.origin.y;
     if (fabs(winDX) < 1.5 && fabs(winDY) < 1.5) {
+        if (cursorMove >= kDragAbandonMinMove) {
+            dragPollMisses++;
+            if (dragPollMisses >= kDragAbandonMaxMisses) {
+                candidateValid = false;
+            }
+        }
         return false;
     }
 
@@ -373,6 +396,10 @@ static bool confirm_window_is_dragging(CGPoint cursor) {
         fabs(winDY - curDY) <= kDragFollowTolerance) {
         isDraggingWindow = true;
         return true;
+    }
+    dragPollMisses++;
+    if (dragPollMisses >= kDragAbandonMaxMisses) {
+        candidateValid = false;
     }
     return false;
 }
@@ -441,7 +468,9 @@ static CGEventRef mouseTapCallback(CGEventTapProxy proxy, CGEventType type,
     (void)refcon;
 
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-        if (mouseTap) CGEventTapEnable(mouseTap, true);
+        if (mouseTap && any_drag_feature_enabled()) {
+            CGEventTapEnable(mouseTap, true);
+        }
         reset_drag_state();
         return event;
     }
@@ -519,7 +548,7 @@ bool iss_drag_tracker_start(ISSEdgeDragCallback edgeCallback, ISSDragReleaseCall
         return false;
     }
     CFRunLoopAddSource(CFRunLoopGetMain(), mouseSource, kCFRunLoopCommonModes);
-    CGEventTapEnable(mouseTap, true);
+    update_mouse_tap_enabled();
     return true;
 }
 
@@ -544,6 +573,7 @@ void iss_drag_set_edge_enabled(bool enabled) {
     if (!enabled) {
         cancel_edge_timer();
     }
+    update_mouse_tap_enabled();
 }
 
 void iss_drag_set_top_edge_enabled(bool enabled) {
@@ -551,10 +581,12 @@ void iss_drag_set_top_edge_enabled(bool enabled) {
     if (!enabled) {
         cancel_top_edge_timer();
     }
+    update_mouse_tap_enabled();
 }
 
 void iss_drag_set_carry_enabled(bool enabled) {
     carryHeldWindowEnabled = enabled;
+    update_mouse_tap_enabled();
 }
 
 void iss_drag_mark_window_moved(uint32_t windowID) {

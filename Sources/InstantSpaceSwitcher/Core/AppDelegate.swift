@@ -43,25 +43,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     retryIssInit()
 
-    if UserDefaults.standard.bool(forKey: "swipeOverride") {
+    let settings = AppSettings.shared
+
+    if settings.swipeOverride {
       iss_set_swipe_override(true)
     }
 
-    let gestureSpeed = UserDefaults.standard.double(forKey: "gestureSpeed")
+    let gestureSpeed = settings.gestureSpeed
     if gestureSpeed > 0 {
       iss_set_gesture_speed(gestureSpeed)
     }
 
-    if UserDefaults.standard.object(forKey: "overlayDetectionEnabled") as? Bool ?? true {
+    if settings.overlayDetectionEnabled {
       iss_set_overlay_detection_enabled(true)
     }
 
-    iss_set_edge_drag_enabled(UserDefaults.standard.bool(forKey: "edgeDragSwitch"))
-    iss_set_top_edge_mission_control_enabled(UserDefaults.standard.object(forKey: "topEdgeMissionControl") as? Bool ?? true)
-    iss_set_carry_held_window_enabled(UserDefaults.standard.object(forKey: "carryHeldWindow") as? Bool ?? true)
+    iss_set_edge_drag_enabled(settings.edgeDragSwitch)
+    iss_set_top_edge_mission_control_enabled(settings.topEdgeMissionControl)
+    iss_set_carry_held_window_enabled(settings.carryHeldWindow)
 
     iss_set_switch_callback { newSpaceIndex in
-      DispatchQueue.main.async {
+      Task { @MainActor in
         if let delegate = NSApp.delegate as? AppDelegate {
           delegate.handleExternalSwitchCallback()
         }
@@ -73,7 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     menuBarController.delegate = self
     menuBarController.setup()
 
-    if UserDefaults.standard.bool(forKey: "hideMenuBarIcon") {
+    if settings.hideMenuBarIcon {
       menuBarController.setIconVisible(false)
     }
 
@@ -279,7 +281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let windowID = iss_focused_window_id()
     guard windowID != 0 else { NSSound.beep(); return }
 
-    let follow = UserDefaults.standard.object(forKey: "followMovedWindow") as? Bool ?? true
+    let follow = AppSettings.shared.followMovedWindow
     moveStartedAt = now
     moveSession = WindowMoveSession(windowID: windowID, displayID: displayID(&info),
                                     follow: follow, target: index, now: now)
@@ -474,7 +476,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
       Task { @MainActor [weak self] in
         guard let self else { return }
-        defer { self.menuBarController.scheduleRefresh(after: 0.1) }
+        defer {
+          if self.menuBarController.isIconVisible && NSScreen.screens.count > 1 {
+            self.menuBarController.scheduleRefresh(after: 0.1)
+          }
+        }
 
         guard let app,
               app.activationPolicy == .regular,
@@ -507,12 +513,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         guard self.moveSession == nil, !iss_window_focus_pending(),
               !self.isTransitionActivation(at: now),
-              UserDefaults.standard.object(forKey: "switchSpaceOnAppActivation") as? Bool ?? true else {
+              AppSettings.shared.switchSpaceOnAppActivation else {
           return
         }
 
         if app.bundleIdentifier == "com.apple.finder",
-           UserDefaults.standard.object(forKey: "ignoreFinderAppActivation") as? Bool ?? true {
+           AppSettings.shared.ignoreFinderAppActivation {
           return
         }
 
@@ -526,7 +532,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               lookup == self.pendingSwitchGeneration, !app.isTerminated,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
               !self.isTransitionActivation(at: Date()), !iss_window_focus_pending(),
-              UserDefaults.standard.object(forKey: "switchSpaceOnAppActivation") as? Bool ?? true
+              AppSettings.shared.switchSpaceOnAppActivation
         else { return }
         var targetIndex: UInt32 = 0
         if iss_find_space_index_for_windows(windows, &targetIndex) {

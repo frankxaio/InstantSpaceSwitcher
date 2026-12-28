@@ -64,17 +64,8 @@ static int32_t iss_double_to_fixed1616(double val) {
     return fixed;
 }
 
-static size_t write_iohid_payload(CGEventRef event, uint8_t *payload) {
-    int64_t phase = CGEventGetIntegerValueField(event, (CGEventField)132);
-    int64_t motion = CGEventGetIntegerValueField(event, (CGEventField)123);
-    double progress = CGEventGetDoubleValueField(event, (CGEventField)124);
-    double pos_x = CGEventGetDoubleValueField(event, (CGEventField)125);
-    double pos_y = CGEventGetDoubleValueField(event, (CGEventField)126);
-    double vel_x = CGEventGetDoubleValueField(event, (CGEventField)129);
-    double vel_y = CGEventGetDoubleValueField(event, (CGEventField)130);
-    int64_t swipe_mask = CGEventGetIntegerValueField(event, (CGEventField)115);
-
-    bool include_velocity = (vel_x != 0.0 || vel_y != 0.0 || phase == 4);
+static size_t write_iohid_payload(const ISSDockSwipeParams *params, uint8_t *payload) {
+    bool include_velocity = (params->vel_x != 0.0 || params->vel_y != 0.0 || params->phase == 4);
     uint32_t event_count = include_velocity ? 2 : 1;
     size_t payload_length = sizeof(IOHIDSystemQueueElementHeader) + sizeof(IOHIDFluidTouchGestureData);
     if (include_velocity) {
@@ -84,7 +75,7 @@ static size_t write_iohid_payload(CGEventRef event, uint8_t *payload) {
     memset(payload, 0, payload_length);
 
     IOHIDSystemQueueElementHeader *header = (IOHIDSystemQueueElementHeader *)payload;
-    uint64_t timestamp = CGEventGetTimestamp(event);
+    uint64_t timestamp = params->timestamp;
     if (timestamp == 0) {
         timestamp = mach_absolute_time();
     }
@@ -97,15 +88,15 @@ static size_t write_iohid_payload(CGEventRef event, uint8_t *payload) {
     IOHIDFluidTouchGestureData *fluid = (IOHIDFluidTouchGestureData *)(payload + sizeof(IOHIDSystemQueueElementHeader));
     fluid->base.size = sizeof(IOHIDFluidTouchGestureData);
     fluid->base.type = kIOHIDEventTypeFluidTouchGesture;
-    fluid->base.options = (uint32_t)((phase & 0xFF) << 24);
+    fluid->base.options = (uint32_t)((params->phase & 0xFF) << 24);
     fluid->base.depth = 0;
-    fluid->position_x = iss_double_to_fixed1616(pos_x);
-    fluid->position_y = iss_double_to_fixed1616(pos_y);
+    fluid->position_x = iss_double_to_fixed1616(params->pos_x);
+    fluid->position_y = iss_double_to_fixed1616(params->pos_y);
     fluid->position_z = 0;
-    fluid->swipe_mask = (uint32_t)swipe_mask;
-    fluid->gesture_motion = (uint16_t)motion;
+    fluid->swipe_mask = (uint32_t)params->swipe_mask;
+    fluid->gesture_motion = (uint16_t)params->motion;
     fluid->gesture_flavor = kIOHIDGestureFlavorDockPrimary;
-    fluid->swipe_progress = iss_double_to_fixed1616(progress);
+    fluid->swipe_progress = iss_double_to_fixed1616(params->progress);
 
     if (include_velocity) {
         IOHIDVelocityEventData *velocity = (IOHIDVelocityEventData *)(payload + sizeof(IOHIDSystemQueueElementHeader) + sizeof(IOHIDFluidTouchGestureData));
@@ -113,16 +104,17 @@ static size_t write_iohid_payload(CGEventRef event, uint8_t *payload) {
         velocity->base.type = kIOHIDEventTypeVelocity;
         velocity->base.options = 0;
         velocity->base.depth = 1;
-        velocity->velocity_x = iss_double_to_fixed1616(vel_x);
-        velocity->velocity_y = iss_double_to_fixed1616(vel_y);
+        velocity->velocity_x = iss_double_to_fixed1616(params->vel_x);
+        velocity->velocity_y = iss_double_to_fixed1616(params->vel_y);
         velocity->velocity_z = 0;
     }
 
     return payload_length;
 }
 
-CGEventRef iss_augment_dock_swipe_event(CGEventRef event) {
-    if (!event) {
+CGEventRef iss_augment_dock_swipe_event_with_params(CGEventRef event,
+                                                    const ISSDockSwipeParams *params) {
+    if (!event || !params) {
         return NULL;
     }
 
@@ -150,7 +142,7 @@ CGEventRef iss_augment_dock_swipe_event(CGEventRef event) {
 
     CFDataSetLength(encoded, capacity);
     uint8_t *tag = CFDataGetMutableBytePtr(encoded) + length;
-    size_t payloadLength = write_iohid_payload(event, tag + 4);
+    size_t payloadLength = write_iohid_payload(params, tag + 4);
     // Big-endian record length and field ID.
     tag[0] = (uint8_t)(payloadLength >> 8);
     tag[1] = (uint8_t)payloadLength;
@@ -160,4 +152,23 @@ CGEventRef iss_augment_dock_swipe_event(CGEventRef event) {
     CGEventRef result = CGEventCreateFromData(NULL, encoded);
     CFRelease(encoded);
     return result;
+}
+
+CGEventRef iss_augment_dock_swipe_event(CGEventRef event) {
+    if (!event) {
+        return NULL;
+    }
+
+    ISSDockSwipeParams params = {
+        .phase = CGEventGetIntegerValueField(event, (CGEventField)132),
+        .motion = CGEventGetIntegerValueField(event, (CGEventField)123),
+        .progress = CGEventGetDoubleValueField(event, (CGEventField)124),
+        .pos_x = CGEventGetDoubleValueField(event, (CGEventField)125),
+        .pos_y = CGEventGetDoubleValueField(event, (CGEventField)126),
+        .vel_x = CGEventGetDoubleValueField(event, (CGEventField)129),
+        .vel_y = CGEventGetDoubleValueField(event, (CGEventField)130),
+        .swipe_mask = CGEventGetIntegerValueField(event, (CGEventField)115),
+        .timestamp = CGEventGetTimestamp(event),
+    };
+    return iss_augment_dock_swipe_event_with_params(event, &params);
 }

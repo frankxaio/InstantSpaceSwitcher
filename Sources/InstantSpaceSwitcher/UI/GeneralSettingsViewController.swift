@@ -36,7 +36,7 @@ final class GeneralSettingsViewController: NSViewController {
   private let animationSpeedOptions = ["Normal", "Fast", "Faster", "Fastest", "Instant"]
   private let animationSpeedValues: [Double] = [40.0, 50.0, 60.0, 80.0, 2000.0]
 
-  private let defaults = UserDefaults.standard
+  private let settings = AppSettings.shared
 
   override func loadView() {
     self.view = FormView()
@@ -145,10 +145,10 @@ final class GeneralSettingsViewController: NSViewController {
   }
 
   private func loadSettings() {
-    let showOSD = defaults.bool(forKey: "showOSD")
+    let showOSD = settings.showOSD
     showOSDCheckbox.state = showOSD ? .on : .off
 
-    let durationMs = defaults.object(forKey: "osdDurationMs") as? Int ?? 200
+    let durationMs = settings.osdDurationMs
     if let index = durationPresets.firstIndex(of: durationMs) {
       osdDurationPopup.selectItem(at: index)
     } else {
@@ -156,23 +156,23 @@ final class GeneralSettingsViewController: NSViewController {
     }
 
     osdDurationPopup.isEnabled = showOSD
-    overlayDetectionCheckbox.state = defaults.object(forKey: "overlayDetectionEnabled") as? Bool ?? true ? .on : .off
+    overlayDetectionCheckbox.state = settings.overlayDetectionEnabled ? .on : .off
     let overlayDetectionEnabled = overlayDetectionCheckbox.state == .on
     showOSDInMissionControlCheckbox.isEnabled = showOSD && overlayDetectionEnabled
-    showOSDInMissionControlCheckbox.state = defaults.bool(forKey: "showOSDInMissionControl") ? .on : .off
+    showOSDInMissionControlCheckbox.state = settings.showOSDInMissionControl ? .on : .off
 
-    hideMenuBarIconCheckbox.state = defaults.bool(forKey: "hideMenuBarIcon") ? .on : .off
-    swipeOverrideCheckbox.state = defaults.bool(forKey: "swipeOverride") ? .on : .off
-    let switchOnAppActivation = defaults.object(forKey: "switchSpaceOnAppActivation") as? Bool ?? true
+    hideMenuBarIconCheckbox.state = settings.hideMenuBarIcon ? .on : .off
+    swipeOverrideCheckbox.state = settings.swipeOverride ? .on : .off
+    let switchOnAppActivation = settings.switchSpaceOnAppActivation
     switchOnAppActivationCheckbox.state = switchOnAppActivation ? .on : .off
-    ignoreFinderAppActivationCheckbox.state = (defaults.object(forKey: "ignoreFinderAppActivation") as? Bool ?? true) ? .on : .off
+    ignoreFinderAppActivationCheckbox.state = settings.ignoreFinderAppActivation ? .on : .off
     ignoreFinderAppActivationCheckbox.isEnabled = switchOnAppActivation
-    followMovedWindowCheckbox.state = (defaults.object(forKey: "followMovedWindow") as? Bool ?? true) ? .on : .off
-    edgeDragSwitchCheckbox.state = defaults.bool(forKey: "edgeDragSwitch") ? .on : .off
-    topEdgeMissionControlCheckbox.state = (defaults.object(forKey: "topEdgeMissionControl") as? Bool ?? true) ? .on : .off
-    carryHeldWindowCheckbox.state = (defaults.object(forKey: "carryHeldWindow") as? Bool ?? true) ? .on : .off
+    followMovedWindowCheckbox.state = settings.followMovedWindow ? .on : .off
+    edgeDragSwitchCheckbox.state = settings.edgeDragSwitch ? .on : .off
+    topEdgeMissionControlCheckbox.state = settings.topEdgeMissionControl ? .on : .off
+    carryHeldWindowCheckbox.state = settings.carryHeldWindow ? .on : .off
 
-    let animationSpeedValue = defaults.double(forKey: "gestureSpeed")
+    let animationSpeedValue = settings.gestureSpeed
     if animationSpeedValue > 0 {
       if let index = animationSpeedValues.firstIndex(where: { $0 == animationSpeedValue }) {
         animationSpeedPopup.selectItem(at: index)
@@ -188,7 +188,7 @@ final class GeneralSettingsViewController: NSViewController {
 
   @objc private func showOSDChanged(_ sender: NSButton) {
     let isEnabled = sender.state == .on
-    defaults.set(isEnabled, forKey: "showOSD")
+    settings.showOSD = isEnabled
     osdDurationPopup.isEnabled = isEnabled
     let overlayDetectionEnabled = overlayDetectionCheckbox.state == .on
     showOSDInMissionControlCheckbox.isEnabled = isEnabled && overlayDetectionEnabled
@@ -196,58 +196,58 @@ final class GeneralSettingsViewController: NSViewController {
 
   @objc private func overlayDetectionChanged(_ sender: NSButton) {
     let isEnabled = sender.state == .on
-    defaults.set(isEnabled, forKey: "overlayDetectionEnabled")
+    settings.overlayDetectionEnabled = isEnabled
     let showOSDEnabled = showOSDCheckbox.state == .on
     showOSDInMissionControlCheckbox.isEnabled = showOSDEnabled && isEnabled
     iss_set_overlay_detection_enabled(isEnabled)
   }
 
   @objc private func showOSDInMissionControlChanged(_ sender: NSButton) {
-    defaults.set(sender.state == .on, forKey: "showOSDInMissionControl")
+    settings.showOSDInMissionControl = sender.state == .on
   }
 
   @objc private func osdDurationChanged(_ sender: NSPopUpButton) {
     let index = sender.indexOfSelectedItem
     guard index >= 0 && index < durationPresets.count else { return }
     let duration = durationPresets[index]
-    defaults.set(duration, forKey: "osdDurationMs")
+    settings.osdDurationMs = duration
   }
 
   @objc private func swipeOverrideChanged(_ sender: NSButton) {
     let isEnabled = sender.state == .on
-    defaults.set(isEnabled, forKey: "swipeOverride")
+    settings.swipeOverride = isEnabled
     iss_set_swipe_override(isEnabled)
   }
 
   @objc private func switchOnAppActivationChanged(_ sender: NSButton) {
     let isEnabled = sender.state == .on
-    defaults.set(isEnabled, forKey: "switchSpaceOnAppActivation")
+    settings.switchSpaceOnAppActivation = isEnabled
     ignoreFinderAppActivationCheckbox.isEnabled = isEnabled
   }
 
   @objc private func ignoreFinderAppActivationChanged(_ sender: NSButton) {
-    defaults.set(sender.state == .on, forKey: "ignoreFinderAppActivation")
+    settings.ignoreFinderAppActivation = sender.state == .on
   }
 
   @objc private func followMovedWindowChanged(_ sender: NSButton) {
-    defaults.set(sender.state == .on, forKey: "followMovedWindow")
+    settings.followMovedWindow = sender.state == .on
   }
 
   @objc private func edgeDragSwitchChanged(_ sender: NSButton) {
     let isEnabled = sender.state == .on
-    defaults.set(isEnabled, forKey: "edgeDragSwitch")
+    settings.edgeDragSwitch = isEnabled
     iss_set_edge_drag_enabled(isEnabled)
   }
 
   @objc private func topEdgeMissionControlChanged(_ sender: NSButton) {
     let isEnabled = sender.state == .on
-    defaults.set(isEnabled, forKey: "topEdgeMissionControl")
+    settings.topEdgeMissionControl = isEnabled
     iss_set_top_edge_mission_control_enabled(isEnabled)
   }
 
   @objc private func carryHeldWindowChanged(_ sender: NSButton) {
     let isEnabled = sender.state == .on
-    defaults.set(isEnabled, forKey: "carryHeldWindow")
+    settings.carryHeldWindow = isEnabled
     iss_set_carry_held_window_enabled(isEnabled)
   }
 
@@ -262,13 +262,13 @@ final class GeneralSettingsViewController: NSViewController {
       velocity = 2000.0
     }
 
-    defaults.set(velocity, forKey: "gestureSpeed")
+    settings.gestureSpeed = velocity
     iss_set_gesture_speed(velocity)
   }
 
   @objc private func hideMenuBarIconChanged(_ sender: NSButton) {
     let hide = sender.state == .on
-    defaults.set(hide, forKey: "hideMenuBarIcon")
+    settings.hideMenuBarIcon = hide
     (NSApp.delegate as? AppDelegate)?.setMenuBarIconVisible(!hide)
   }
 

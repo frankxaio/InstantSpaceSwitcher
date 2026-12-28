@@ -39,6 +39,9 @@ mkdir -p "${APP_BUNDLE}/Contents/MacOS"
 mkdir -p "${APP_BUNDLE}/Contents/Resources"
 cp "${BUILD_PATH}/${PRODUCT_NAME}" "${APP_BUNDLE}/Contents/MacOS/"
 cp "${BUILD_PATH}/ISSCli" "${APP_BUNDLE}/Contents/MacOS/"
+if [[ "${BUILD_CONFIG}" == "release" ]]; then
+  strip -x "${APP_BUNDLE}/Contents/MacOS/${PRODUCT_NAME}" "${APP_BUNDLE}/Contents/MacOS/ISSCli"
+fi
 cp Info.plist "${APP_BUNDLE}/Contents/"
 if [ -d "Resources" ]; then
   cp -R Resources/* "${APP_BUNDLE}/Contents/Resources/"

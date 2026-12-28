@@ -36,7 +36,15 @@ class HotKeyManager {
     }
   }
 
+  private static let relevantModifierMask: UInt64 = UInt64(
+    NSEvent.ModifierFlags([.command, .option, .control, .shift]).rawValue
+  )
+
   private var shortcuts: [Shortcut: HotkeyIdentifier] = [:]
+  private var hasUnmodifiedShortcut = false
+  private var keyCodeMaskLo: UInt64 = 0
+  private var keyCodeMaskHi: UInt64 = 0
+  private var hasHighKeyCode = false
   private var handle: ((HotkeyIdentifier) -> Void)?
   private var pending = PendingActions()
   private var eventTap: CFMachPort?
@@ -51,20 +59,46 @@ class HotKeyManager {
     for id in HotkeyIdentifier.allCases where store.isEnabled(id) {
       let shortcut = Shortcut(store.combination(for: id))
       // Resolve duplicate bindings in declaration order.
-      if shortcuts[shortcut] == nil { shortcuts[shortcut] = id }
+      if shortcuts[shortcut] == nil {
+        shortcuts[shortcut] = id
+        if shortcut.modifiers == 0 {
+          hasUnmodifiedShortcut = true
+        }
+        if shortcut.keyCode < 64 {
+          keyCodeMaskLo |= (UInt64(1) << shortcut.keyCode)
+        } else if shortcut.keyCode < 128 {
+          keyCodeMaskHi |= (UInt64(1) << (shortcut.keyCode - 64))
+        } else {
+          hasHighKeyCode = true
+        }
+      }
+    }
+    if shortcuts.isEmpty {
+      if let eventTap, CFMachPortIsValid(eventTap) {
+        CGEvent.tapEnable(tap: eventTap, enable: false)
+      }
+      return
     }
     installEventTap()
   }
 
   func unregisterAll() {
     shortcuts.removeAll(keepingCapacity: true)
+    hasUnmodifiedShortcut = false
+    keyCodeMaskLo = 0
+    keyCodeMaskHi = 0
+    hasHighKeyCode = false
     pending = PendingActions()
     handle = nil
+    if let eventTap, CFMachPortIsValid(eventTap) {
+      CGEvent.tapEnable(tap: eventTap, enable: false)
+    }
   }
 
   private func installEventTap() {
     if let eventTap {
       if CFMachPortIsValid(eventTap) {
+        CGEvent.tapEnable(tap: eventTap, enable: true)
         return
       }
       self.eventTap = nil
@@ -83,7 +117,7 @@ class HotKeyManager {
           let manager = Unmanaged<HotKeyManager>.fromOpaque(userInfo).takeUnretainedValue()
 
           if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let eventTap = manager.eventTap {
+            if !manager.shortcuts.isEmpty, let eventTap = manager.eventTap {
               CGEvent.tapEnable(tap: eventTap, enable: true)
             }
             return Unmanaged.passUnretained(event)
@@ -122,13 +156,26 @@ class HotKeyManager {
     DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
       guard let self else { return }
       self.retryScheduled = false
+      guard !self.shortcuts.isEmpty else { return }
       self.installEventTap()
     }
   }
 
   private func dispatch(event: CGEvent) -> Bool {
+    let rawFlags = event.flags.rawValue
+    if !hasUnmodifiedShortcut && (rawFlags & Self.relevantModifierMask) == 0 {
+      return false
+    }
     let keyCode = UInt32(event.getIntegerValueField(.keyboardEventKeycode))
-    let shortcut = Shortcut(keyCode: keyCode, flags: event.flags.rawValue)
+    if keyCode < 64 {
+      if (keyCodeMaskLo & (UInt64(1) << keyCode)) == 0 { return false }
+    } else if keyCode < 128 {
+      if (keyCodeMaskHi & (UInt64(1) << (keyCode - 64))) == 0 { return false }
+    } else if !hasHighKeyCode {
+      return false
+    }
+
+    let shortcut = Shortcut(keyCode: keyCode, flags: rawFlags)
     guard let action = shortcuts[shortcut] else { return false }
     if (action.spaceIndex != nil || action.moveToSpaceNumber != nil) &&
        event.getIntegerValueField(.keyboardEventAutorepeat) != 0 {
