@@ -59,6 +59,7 @@ typedef uint64_t CGSSpaceID;
 extern CFArrayRef CGSCopyManagedDisplaySpaces(CGSConnectionID connection, CFStringRef display) __attribute__((weak_import));
 extern CFStringRef CGSCopyActiveMenuBarDisplayIdentifier(CGSConnectionID connection) __attribute__((weak_import));
 extern CGSConnectionID CGSMainConnectionID(void) __attribute__((weak_import));
+extern CGSSpaceID CGSManagedDisplayGetCurrentSpace(CGSConnectionID connection, CFStringRef display) __attribute__((weak_import));
 extern CGSSpaceID CGSGetActiveSpace(CGSConnectionID connection) __attribute__((weak_import));
 extern CFArrayRef CGSCopySpacesForWindows(CGSConnectionID connection, int mask, CFArrayRef windowIDs) __attribute__((weak_import));
 
@@ -693,6 +694,7 @@ bool iss_init(void) {
 }
 
 void iss_destroy(void) {
+    iss_cancel_window_transfer();
     cancel_pending_focus();
     iss_drag_tracker_stop();
     syntheticEventsToPassThrough = 0;
@@ -738,6 +740,7 @@ static bool switch_to_target(const ISSSpaceInfo *info, unsigned int currentIndex
                              unsigned int targetIndex, bool allowCarry) {
     if (targetIndex >= info->spaceCount) return false;
     if (currentIndex == targetIndex) return true;
+    iss_cancel_window_transfer();
     cancel_pending_focus();
 
     uint32_t carriedWindow = allowCarry ? iss_drag_get_carried_window() : 0;
@@ -1208,12 +1211,51 @@ static void schedule_focus_window(uint32_t windowID, unsigned int targetIndex) {
     focusStart = now_ns();
     // Space notifications normally complete the move. Retry only while the
     // window is still becoming visible or the notification is missing.
-    focusTimer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 0.04,
-                                      0.05, 0, 0, focus_window_timer_fired, NULL);
+    focusTimer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 0.008,
+                                      0.03, 0, 0, focus_window_timer_fired, NULL);
     if (focusTimer) CFRunLoopAddTimer(CFRunLoopGetMain(), focusTimer, kCFRunLoopCommonModes);
 }
 
-static bool move_window_to_space_index(uint32_t windowID, unsigned int targetIndex) {
+// The window stays on the source Space while the Dock prepares the switch.
+// Match the live destination ID, never a prediction or an intermediate hop.
+typedef struct {
+    uint32_t windowID;
+    unsigned int index;
+    CGSSpaceID space;
+    CFStringRef display;
+    uint64_t started;
+} WindowTransfer;
+
+static WindowTransfer transfer;
+
+void iss_cancel_window_transfer(void) {
+    if (transfer.display) CFRelease(transfer.display);
+    transfer = (WindowTransfer){0};
+}
+
+ISSWindowTransferStatus iss_update_window_transfer(void) {
+    if (!transfer.display) return ISSTransferIdle;
+    const uint64_t elapsed = now_ns() - transfer.started;
+    if (elapsed >= 1200 * NSEC_PER_MSEC ||
+        CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState,
+                                                kCGEventLeftMouseDown) < (double)elapsed / NSEC_PER_SEC) {
+        iss_cancel_window_transfer();
+        return ISSTransferCancelled;
+    }
+
+    CGSSpaceID current = CGSManagedDisplayGetCurrentSpace(CGSMainConnectionID(), transfer.display);
+    if (current != transfer.space) return ISSTransferWaiting;
+
+    const uint32_t window = transfer.windowID;
+    const unsigned int index = transfer.index;
+    const CGSSpaceID target = transfer.space;
+    iss_cancel_window_transfer();
+    if (!iss_bridged_move_window(window, target)) return ISSTransferCancelled;
+    schedule_focus_window(window, index);
+    return ISSTransferIdle;
+}
+
+static bool perform_window_move(uint32_t windowID, unsigned int targetIndex, bool follow) {
     if (windowID == 0 || !iss_bridged_available() || !cgs_symbols_available()) {
         return false;
     }
@@ -1305,18 +1347,36 @@ static bool move_window_to_space_index(uint32_t windowID, unsigned int targetInd
         }
     }
 
+    // Validate before switching. Dragging and move-only shortcuts still
+    // transfer immediately, without changing the active Space.
+    bool success = false;
+    if (foundTarget && targetSpaceID && targetSpaceType == 0) {
+        if (windowSpaceID == targetSpaceID) {
+            success = true;
+        } else if (!follow) {
+            success = iss_bridged_move_window(windowID, targetSpaceID);
+        } else {
+            CFStringRef display = CFDictionaryGetValue(targetDisplay, CFSTR("Display Identifier"));
+            ISSSpaceInfo info;
+            if (display && CFGetTypeID(display) == CFStringGetTypeID() &&
+                &CGSManagedDisplayGetCurrentSpace != NULL && iss_get_space_info(&info)) {
+                CFStringRef cursorDisplay = CFStringCreateWithCString(NULL, info.displayID, kCFStringEncodingUTF8);
+                if (CFEqual(cursorDisplay, display) &&
+                    switch_to_target(&info, effective_index(&info), targetIndex, false)) {
+                    transfer = (WindowTransfer){windowID, targetIndex, targetSpaceID,
+                                                CFRetain(display), now_ns()};
+                    success = iss_update_window_transfer() != ISSTransferCancelled;
+                }
+                CFRelease(cursorDisplay);
+            }
+        }
+    }
     CFRelease(displays);
+    return success;
+}
 
-    // Only move into regular user spaces (type == 0), not fullscreen spaces.
-    if (!foundTarget || targetSpaceID == 0 || targetSpaceType != 0) {
-        return false;
-    }
-
-    if (windowSpaceID == targetSpaceID) {
-        return true;
-    }
-
-    return iss_bridged_move_window(windowID, targetSpaceID);
+static bool move_window_to_space_index(uint32_t windowID, unsigned int targetIndex) {
+    return perform_window_move(windowID, targetIndex, false);
 }
 
 static void handle_drag_release_focus(uint32_t windowID) {
@@ -1356,25 +1416,9 @@ static void handle_edge_drag_switch(uint32_t windowID, ISSDirection direction) {
 }
 
 bool iss_move_window_to_index(uint32_t windowID, unsigned int targetIndex, bool followWindow) {
-    if (windowID == 0) {
-        return false;
-    }
-
-    if (!move_window_to_space_index(windowID, targetIndex)) {
-        return false;
-    }
-
+    iss_cancel_window_transfer();
     cancel_pending_focus();
-    if (followWindow) {
-        // The caller waits for the previous landing. Re-read the live index:
-        // moving the front window can itself cause the Dock to change Spaces.
-        ISSSpaceInfo info;
-        if (!iss_get_space_info(&info) ||
-            !switch_to_target(&info, info.currentIndex, targetIndex, false)) return false;
-        schedule_focus_window(windowID, targetIndex);
-    }
-
-    return true;
+    return perform_window_move(windowID, targetIndex, followWindow);
 }
 
 void iss_set_edge_drag_enabled(bool enabled) {

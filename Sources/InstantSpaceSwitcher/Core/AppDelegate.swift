@@ -263,6 +263,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   private func cancelWindowMove() {
+    iss_cancel_window_transfer()
     moveTask?.cancel()
     moveTask = nil
     moveSession = nil
@@ -285,12 +286,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     moveStartedAt = now
     moveSession = WindowMoveSession(windowID: windowID, displayID: displayID(&info),
                                     follow: follow, target: index, now: now)
+    advanceWindowMove()
+    guard moveSession != nil else { return }
     moveTask = Task { @MainActor [weak self] in
-      try? await Task.sleep(nanoseconds: 80_000_000)
       while !Task.isCancelled, let self, self.moveSession != nil {
-        self.advanceWindowMove()
-        if self.moveSession == nil { break }
-        try? await Task.sleep(nanoseconds: 40_000_000)
+        // Check the display ID quickly only while a transfer is outstanding.
+        // The normal Space notification can also complete it between ticks.
+        switch iss_update_window_transfer() {
+        case ISSTransferWaiting:
+          try? await Task.sleep(nanoseconds: 4_000_000)
+        case ISSTransferCancelled:
+          self.cancelWindowMove()
+        default:
+          try? await Task.sleep(nanoseconds: 40_000_000)
+          if !Task.isCancelled { self.advanceWindowMove() }
+        }
       }
     }
   }
@@ -412,6 +422,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ) { [weak self] _ in
       Task { @MainActor [weak self] in
         guard let self else { return }
+        if iss_update_window_transfer() == ISSTransferCancelled {
+          self.cancelWindowMove()
+        }
         self.refreshSpaceInfo()
         iss_reset_predictions()
         if iss_window_focus_pending() {

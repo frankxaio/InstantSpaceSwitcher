@@ -3,15 +3,30 @@
 #include <ApplicationServices/ApplicationServices.h>
 #include <assert.h>
 #include "window_drag.h"
+#include "bridged_ops.h"
 
-static unsigned int posts, carryChecks;
+static unsigned int posts, carryChecks, moves;
+static uint64_t activeSpace;
+static bool record_move(uint32_t window, uint64_t space) {
+    assert(window == 42 && space == 30 && activeSpace == 30);
+    moves++;
+    return true;
+}
 static void count_post(CGEventTapLocation tap, CGEventRef event);
 static uint32_t no_carry(void) { carryChecks++; return 0; }
 
 // Exercise the internal switching logic without posting events or moving windows.
 #define CGEventPost count_post
+#define CGSManagedDisplayGetCurrentSpace fake_current
+#define iss_bridged_move_window record_move
+#define CGEventSourceSecondsSinceLastEventType(state, event) 10.0
 #define iss_drag_get_carried_window no_carry
 #include "ISS.c"
+
+uint64_t fake_current(int32_t connection, CFStringRef display) {
+    assert(CFEqual(display, CFSTR("display")));
+    return activeSpace;
+}
 
 static void count_post(CGEventTapLocation tap, CGEventRef event) {
     assert(tap == kCGSessionEventTap);
@@ -63,6 +78,22 @@ int main(void) {
     unsigned int index;
     assert(!get_prediction("other", &index));
     assert(effective_index(&display) == 7);
+
+    // A prediction and intermediate Space must never detach the window.
+    transfer = (WindowTransfer){42, 2, 30, CFRetain(CFSTR("display")), now_ns()};
+    activeSpace = 10;
+    assert(iss_update_window_transfer() == ISSTransferWaiting && moves == 0);
+    activeSpace = 20;
+    assert(iss_update_window_transfer() == ISSTransferWaiting && moves == 0);
+    activeSpace = 30;
+    assert(iss_update_window_transfer() == ISSTransferIdle && moves == 1);
+    assert(iss_update_window_transfer() == ISSTransferIdle && moves == 1);
+    assert(focusWindowID == 42 && focusTarget == 2);
+    transfer = (WindowTransfer){42, 2, 30, CFRetain(CFSTR("display")), now_ns() - 2 * NSEC_PER_SEC};
+    assert(iss_update_window_transfer() == ISSTransferCancelled && moves == 1);
+    transfer = (WindowTransfer){42, 2, 30, CFRetain(CFSTR("display")), now_ns()};
+    iss_cancel_window_transfer();
+    assert(iss_update_window_transfer() == ISSTransferIdle && moves == 1);
 
     schedule_focus_window(1, 2);
     schedule_focus_window(2, 3);

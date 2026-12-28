@@ -6,12 +6,14 @@ final class WindowMoveSessionTests: XCTestCase {
     WindowMoveSession(windowID: 42, displayID: "display", follow: follow, target: 0, now: 0)
   }
 
-  func testRapidDestinationsCollapseBeforeFirstMove() {
+  func testFirstMoveIsImmediateAndFollowUpsCoalesce() {
     var move = session()
+    XCTAssertEqual(move.advance(current: 1, now: 0), .move(42, 0))
     move.request(1, now: 0.03)
     move.request(2, now: 0.06)
     XCTAssertEqual(move.advance(current: 0, now: 0.10), .wait)
-    XCTAssertEqual(move.advance(current: 0, now: 0.15), .move(42, 2))
+    XCTAssertEqual(move.advance(current: 0, now: 0.15), .wait)
+    XCTAssertEqual(move.advance(current: 0, now: 0.23), .move(42, 2))
   }
 
   func testReversalWaitsForStableLandingAndKeepsOriginalWindow() {

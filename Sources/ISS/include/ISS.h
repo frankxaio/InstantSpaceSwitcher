@@ -133,9 +133,17 @@ uint32_t iss_focused_window_id(void);
  * @brief Moves the captured window to the specified zero-based space index.
  * @param targetIndex Zero-based index of the destination space.
  * @param followWindow If true, also switch to the destination space and focus the window.
- * @return true if the window was moved (or was already on the target space).
+ * @return true if accepted. Followed moves complete when the destination becomes active.
  */
 bool iss_move_window_to_index(uint32_t windowID, unsigned int targetIndex, bool followWindow);
+
+typedef enum {
+    ISSTransferIdle, ISSTransferWaiting, ISSTransferCancelled
+} ISSWindowTransferStatus;
+
+/** Complete a followed move on the main thread when the target Space is active. */
+ISSWindowTransferStatus iss_update_window_transfer(void);
+void iss_cancel_window_transfer(void);
 
 /** Pending focus expires on new input or timeout. Call on the main run loop. */
 bool iss_window_focus_pending(void);

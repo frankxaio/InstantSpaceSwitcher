@@ -51,8 +51,9 @@ struct WindowMoveSession {
       }
     }
 
-    // Collapse a quick sequence before moving or posting any gesture.
-    guard now - requestedAt >= 0.08 else { return .wait }
+    // The first keypress is immediate. Only debounce requests arriving
+    // during an existing move, once the previous landing is stable.
+    if sent != nil && now - requestedAt < 0.08 { return .wait }
     sent = requested
     sentAt = now
     landedAt = nil
